@@ -1,0 +1,143 @@
+"""Training loop shared by DQN and PPO.
+
+Written against the multi-agent env API, so Phase 3 (parameter sharing) reuses it as is:
+every signal's transitions go into the same agent, keyed by agent id.
+
+Seeds: training episodes use seeds 0, 1, 2, ...; validation uses 900+; final evaluation 1000+.
+"""
+from __future__ import annotations
+
+import csv
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from atsc.agents.common import set_seed
+from atsc.config import Config, save_config
+from atsc.controllers.rl import RLController
+from atsc.env.sumo_env import SumoEnv
+from atsc.evaluation import run_episode, scenario_cfg
+
+
+def make_agent(algo: str, obs_dim: int, n_actions: int, hp: dict, seed: int):
+    if algo == "dqn":
+        from atsc.agents.dqn import DQNAgent
+        return DQNAgent(obs_dim, n_actions, hp, seed)
+    if algo == "ppo":
+        from atsc.agents.ppo import PPOAgent
+        return PPOAgent(obs_dim, n_actions, hp, seed)
+    raise ValueError(algo)
+
+
+def run_training_episode(env, agent, seed: int) -> tuple[dict, float, dict]:
+    obs, _ = env.reset(seed=seed)
+    pending = {}  # agent_id -> (obs, action) waiting for its outcome
+    ep_return, logs = 0.0, {}
+    while env.agents:
+        actions = {}
+        for a, o in obs.items():
+            actions[a] = agent.act(o, agent_id=a)
+            pending[a] = (o, actions[a])
+        obs, rew, term, trunc, info = env.step(actions)
+        for a, o2 in obs.items():
+            if a in pending:
+                o, act = pending.pop(a)
+                out = agent.observe(o, act, rew[a], o2, done=term[a], agent_id=a, truncated=trunc[a])
+                if out:
+                    logs = out
+                ep_return += rew[a]
+                # an agent that is asked to act again gets a fresh pending entry next loop
+    return next(iter(info.values()))["episode"], ep_return, logs
+
+
+def validate(cfg: Config, agent, scenarios, seed: int) -> dict:
+    ctrl = RLController(agent)
+    res = {}
+    for sc in scenarios:
+        env = SumoEnv(scenario_cfg(cfg, sc))
+        m, _ = run_episode(env, ctrl, seed)
+        env.close()
+        res[sc] = m
+    return res
+
+
+def train(cfg: Config, algo: str, out_dir: Path, log=None) -> Path:
+    log = log or (lambda m: print(m, flush=True))
+    t = cfg.train
+    set_seed(int(t.seed))
+    torch.set_num_threads(1)  # tiny networks: threading overhead costs more than it saves
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_config(cfg, out_dir / "config.yaml")
+
+    scenarios = list(t.scenarios)
+    envs = {sc: SumoEnv(scenario_cfg(cfg, sc)) for sc in scenarios}
+    probe = envs[scenarios[0]]
+    a0 = probe.possible_agents[0]
+    hp = dict(cfg.agents[algo])
+    if algo == "ppo":
+        hp["total_steps"] = int(t.episodes) * 720  # ~720 decisions per 1 h episode, for lr annealing
+    agent = make_agent(algo, probe.obs_dims[a0], probe.n_actions[a0], hp, int(t.seed))
+
+    rng = np.random.default_rng(int(t.seed))
+    fields = ["episode", "scenario", "return", "avg_wait", "p95_wait", "max_wait", "throughput",
+              "steps", "epsilon", "wall_s"]
+    log_f = open(out_dir / "train_log.csv", "w", newline="")
+    writer = csv.DictWriter(log_f, fieldnames=fields + ["loss", "q_mean", "pg_loss", "v_loss",
+                                                        "entropy", "kl", "clipfrac"], extrasaction="ignore")
+    writer.writeheader()
+    val_f = open(out_dir / "val_log.csv", "w", newline="")
+    val_w = csv.writer(val_f)
+    val_w.writerow(["episode", "score"] + [f"{sc}_avg_wait" for sc in scenarios] +
+                   [f"{sc}_p95_wait" for sc in scenarios])
+
+    tb = None
+    if t.get("tensorboard", False):
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            tb = SummaryWriter(str(out_dir / "tb"))
+        except ImportError:
+            log("tensorboard not installed - skipping (pip install tensorboard)")
+
+    best, t_start = float("inf"), time.time()
+    for ep in range(int(t.episodes)):
+        sc = scenarios[int(rng.integers(len(scenarios)))]
+        t0 = time.time()
+        m, ret, logs = run_training_episode(envs[sc], agent, seed=ep)
+        row = {"episode": ep, "scenario": sc, "return": round(ret, 3), "steps": agent.steps,
+               "epsilon": round(getattr(agent, "epsilon", 0.0), 3), "wall_s": round(time.time() - t0, 2),
+               **{k: round(m[k], 2) for k in ("avg_wait", "p95_wait", "max_wait", "throughput")},
+               **{k: round(v, 4) for k, v in logs.items()}}
+        writer.writerow(row)
+        log_f.flush()
+        if tb:
+            tb.add_scalar(f"train/avg_wait_{sc}", m["avg_wait"], ep)
+            tb.add_scalar("train/return", ret, ep)
+            for k, v in logs.items():
+                tb.add_scalar(f"loss/{k}", v, ep)
+
+        if (ep + 1) % int(t.val_every) == 0 or ep + 1 == int(t.episodes):
+            val = validate(cfg, agent, scenarios, seed=int(t.val_seed))
+            # score = mean over scenarios of avg_wait relative to the scenario's own scale
+            score = float(np.mean([val[s]["avg_wait"] for s in scenarios]))
+            val_w.writerow([ep + 1, round(score, 2)] + [round(val[s]["avg_wait"], 2) for s in scenarios] +
+                           [round(val[s]["p95_wait"], 2) for s in scenarios])
+            val_f.flush()
+            tag = ""
+            if score < best:
+                best, tag = score, "  <- best"
+                agent.save(out_dir / "best.pt")
+            if tb:
+                for s in scenarios:
+                    tb.add_scalar(f"val/avg_wait_{s}", val[s]["avg_wait"], ep)
+            log(f"ep {ep + 1:4d} | {time.time() - t_start:6.0f}s | val avg_wait " +
+                " ".join(f"{s}={val[s]['avg_wait']:.1f}" for s in scenarios) + tag)
+    agent.save(out_dir / "last.pt")
+    for e in envs.values():
+        e.close()
+    log_f.close()
+    val_f.close()
+    if tb:
+        tb.close()
+    return out_dir / "best.pt"

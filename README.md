@@ -1,0 +1,225 @@
+# Adaptive Traffic Signal Control with Multi-Agent RL and Safety Constraints
+
+Built from scratch: our own SUMO/TraCI environment (no sumo-rl) and, from Phase 2, our own
+PyTorch implementations of DQN, PPO, MAPPO and Lagrangian PPO (no Stable-Baselines3).
+
+| Phase | What | Status |
+|---|---|---|
+| 0 | Setup, config system, network generator, TraCI env, random agent | ✅ |
+| 1 | Baselines (fixed-time, Webster, actuated, max-pressure) + evaluation harness | ✅ |
+| 2 | Single-agent DQN + PPO from scratch, reward ablation, paired evaluation | ✅ |
+| 3 | Grid networks, independent learners with parameter sharing | ⏳ |
+| 4 | MAPPO (centralised critic), neighbour communication | |
+| 5 | Safety shield + Lagrangian PPO + emergency pre-emption | |
+| 6 | Real OSM network, robustness tests | |
+| 7 | Dashboard, report | |
+
+## Setup (Windows, PowerShell)
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+That's it: `eclipse-sumo` ships SUMO itself, including `sumo-gui`. If you already installed SUMO with
+the official installer, `SUMO_HOME` is used instead. (Linux/WSL: same commands, `source .venv/bin/activate`.)
+
+## Run
+
+```powershell
+python scripts/build_network.py                                   # network + off_peak / peak / rush routes
+python scripts/run_controller.py --controller actuated env.gui=true   # watch any controller
+python scripts/run_controller.py --controller webster --scenario rush
+python scripts/evaluate.py                                        # full baseline table (150 episodes)
+python scripts/evaluate.py eval.workers=8                         # use more cores
+python -m pytest -q                                               # 21 tests
+```
+
+Controllers: `random`, `fixed_time`, `webster`, `actuated`, `max_pressure`, and the ablation variants
+`max_pressure_lane` / `max_pressure_movement`. Any config value can be overridden as `key.sub=value`.
+`evaluate.py` writes `runs/eval_<time>/` with `episodes.csv`, `summary.csv`, `results.md`,
+`queue_timeseries.csv` and the exact config used.
+
+## Train and evaluate RL agents (Phase 2)
+
+```powershell
+python scripts/train.py --algo ppo train.episodes=400                 # ~25 min on one core
+python scripts/train.py --algo dqn train.episodes=400 agents.dqn.eps_decay_steps=60000
+python scripts/train.py --algo ppo signal.reward=queue train.episodes=400
+python scripts/reward_ablation.py --algo ppo train.episodes=400       # all 3 rewards in parallel + eval
+python scripts/evaluate.py --controllers actuated max_pressure ppo=runs/<run>/best.pt
+python scripts/plot_training.py PPO=runs/<run1> DQN=runs/<run2> --out docs/curves.png
+```
+
+Each run folder holds `best.pt` (best on the validation seed), `last.pt`, `train_log.csv`, `val_log.csv`
+and its config. Seeds never overlap: training 0–399, validation 900, evaluation 1000–1009.
+`evaluate.py` now also prints a **paired comparison**: each controller vs. the best baseline on the same
+seeds, with a 95% confidence interval, and a verdict of better / worse / tie.
+
+## Layout
+
+```
+atsc/
+  config.py              YAML + dotted CLI overrides
+  evaluation.py          multi-seed parallel evaluation harness, summary + markdown table
+  controllers/baselines.py  random, fixed-time, Webster, actuated, max-pressure
+  controllers/rl.py      wraps a trained checkpoint as a controller
+  agents/dqn.py          Double + dueling DQN, replay buffer, target network
+  agents/ppo.py          PPO-clip, GAE, truncation bootstrapping, reward scaling, multi-agent streams
+  agents/common.py       MLP, running stats, save/load
+  training.py            training loop (multi-agent API, ready for parameter sharing)
+  networks/build.py      generates the intersection (netconvert) and Bernoulli-arrival demand
+  env/traffic_signal.py  one signal = one agent: phases, yellow insertion, min-green, obs, reward
+  env/sumo_env.py        multi-agent env with a PettingZoo-parallel-style API
+  utils/sumo_utils.py    finds SUMO binaries on Windows/Linux
+configs/single_intersection.yaml
+scripts/build_network.py, run_controller.py, evaluate.py, train.py, reward_ablation.py, plot_training.py
+tests/test_env.py, test_baselines.py, test_agents.py
+docs/  learning curves and the Phase 2 results table
+```
+
+## Environment design
+
+**Network.** A 4-arm intersection, 300 m arms, 3 lanes per approach (right / straight / dedicated left).
+The dedicated left lanes give 4 green phases: N-S through, N-S protected left, E-W through, E-W protected left.
+Turns are **protected only** (no "go when there's a gap" lefts), so every phase is conflict-free. See finding 1.
+
+**Demand.** Bernoulli arrivals per origin–destination pair, so every seed gives different traffic.
+N-S is the major road (600 veh/h per arm vs 300). `off_peak` runs at 0.6×, `peak` ramps 0.8× → 1.4× → 1.0×,
+and `rush` is near-saturated and directional (heavy inbound from N, 1.6× at its peak).
+
+**Agent interface.**
+- *Action*: which green phase to show next. Switching inserts a 3 s yellow automatically. A switch
+  before `min_green` (10 s) is ignored.
+- *Observation* (30-dim): one-hot current phase, a "can switch" flag, time in the current phase, and per
+  incoming lane the density and the queue (each normalised by lane capacity). With `signal.obs_wait=true`,
+  each lane's longest wait is appended (42-dim).
+- *Reward* (configurable): `diff_waiting_time` (default), `queue`, or `pressure`.
+- Agents decide every `delta_time` = 5 s. `step()` returns observations only for agents that must act,
+  so signals in later multi-agent phases can run on different clocks.
+
+**Episode metrics (per vehicle).** Average / 95th-percentile / max waiting time, average travel time,
+average queue, throughput, teleports (SUMO removes a vehicle stuck for more than 300 s, a sign of gridlock),
+and backlog (vehicles that could not enter a full lane). Vehicles still in the network at the end count
+with their time so far, so a controller can't look good by trapping cars.
+
+## Baselines
+
+| Controller | How it decides |
+|---|---|
+| `fixed_time` | Cycles 30/10/30/10 s. A typical untuned plan. |
+| `webster` | Fixed-time plan tuned with Webster's formula from the known demand (cycle ≈ 100 s in rush). The best a traffic engineer can do without sensors. |
+| `actuated` | Min-green 10 s, then extends while a 30 m virtual loop sees vehicles, up to a per-phase max-green. Skips phases with no one waiting. What most real "smart" signals do. |
+| `max_pressure` | After min-green, picks the phase with the largest (upstream − downstream) queue. Standard baseline in ATSC papers. |
+
+All controllers act through the same environment as the RL agents: 5 s decisions, automatic 3 s yellow,
+10 s min-green.
+
+## Phase 1 results (10 seeds per cell, mean ± std, best non-random in bold)
+
+Evaluation seeds are 1000–1009; training in later phases uses other seeds.
+
+**off_peak**
+
+| Controller | Avg wait (s) | P95 wait (s) | Max wait (s) | Avg travel (s) | Avg queue | Throughput |
+|---|---|---|---|---|---|---|
+| random | 32.3 ± 7.9 | 121.3 ± 30.0 | 263.6 ± 78.1 | 85.7 ± 9.1 | 9.7 ± 2.4 | 1057 |
+| fixed_time | 19.3 ± 0.4 | 58.8 ± 2.0 | 98.2 ± 18.9 | 70.7 ± 0.6 | 5.8 ± 0.2 | 1061 |
+| webster | 13.6 ± 0.8 | 38.3 ± 0.5 | 59.9 ± 7.1 | 65.4 ± 1.0 | 4.1 ± 0.3 | 1064 |
+| actuated | 11.1 ± 0.7 | 35.7 ± 1.1 | **52.4 ± 3.1** | 62.6 ± 0.9 | 3.4 ± 0.3 | 1064 |
+| max_pressure | **8.7 ± 0.5** | **31.1 ± 1.8** | 144.5 ± 44.3 | **60.2 ± 0.6** | **2.6 ± 0.2** | **1066** |
+
+**peak**
+
+| Controller | Avg wait (s) | P95 wait (s) | Max wait (s) | Avg travel (s) | Avg queue | Throughput |
+|---|---|---|---|---|---|---|
+| random | 89.1 ± 11.3 | 369.7 ± 61.0 | 587.2 ± 178.2 | 167.1 ± 12.0 | 47.0 ± 4.8 | 1799 |
+| fixed_time | 29.3 ± 3.5 | 100.5 ± 25.8 | 269.5 ± 61.4 | 82.8 ± 4.0 | 16.8 ± 2.1 | 2024 |
+| webster | 19.3 ± 1.0 | 53.5 ± 1.8 | 128.8 ± 31.9 | 72.1 ± 1.3 | 11.1 ± 0.7 | **2032** |
+| actuated | 18.0 ± 0.9 | 56.9 ± 2.8 | **92.0 ± 13.1** | 70.5 ± 1.1 | 10.4 ± 0.6 | 2030 |
+| max_pressure | **14.6 ± 0.8** | **49.3 ± 2.7** | 187.1 ± 43.5 | **68.5 ± 1.2** | **8.4 ± 0.6** | **2032** |
+
+**rush**
+
+| Controller | Avg wait (s) | P95 wait (s) | Max wait (s) | Avg travel (s) | Avg queue | Throughput |
+|---|---|---|---|---|---|---|
+| random | 96.7 ± 9.8 | 373.5 ± 60.9 | 602.6 ± 177.3 | 179.0 ± 11.9 | 56.1 ± 5.1 | 1979 |
+| fixed_time | 63.9 ± 6.1 | 246.9 ± 50.9 | 645.6 ± 62.3 | 128.1 ± 7.5 | 41.7 ± 4.3 | 2249 |
+| webster | 31.7 ± 4.3 | 103.8 ± 26.2 | 268.2 ± 63.7 | **86.3 ± 5.3** | 21.3 ± 3.3 | 2372 |
+| actuated | **31.4 ± 4.7** | **99.6 ± 17.2** | **185.9 ± 46.5** | 88.7 ± 6.8 | **21.2 ± 3.6** | **2378** |
+| max_pressure | 36.2 ± 5.8 | 120.9 ± 16.8 | 401.0 ± 65.4 | 104.8 ± 9.1 | 24.3 ± 4.2 | 2352 |
+
+No baseline teleports a vehicle in any scenario.
+
+**The bar for Phase 2:** beat **max-pressure** on average wait in off-peak and peak, and **actuated** in rush,
+without a worse max wait than actuated.
+
+## Findings so far
+
+1. **Permissive left turns deadlock the junction.** In netconvert's default program, left-turners may go
+   through gaps in oncoming traffic during the through phase. Under heavy demand they enter the box, wait for
+   a gap that never comes, and block the through traffic that would create one. Fixed-time and actuated
+   escape because they cycle to the protected-left phase. Max-pressure keeps re-selecting the locked phase:
+   avg wait 305 s, 39 teleports per episode in rush. Protected-only turns remove it (`protected_turns_only`,
+   regression-tested).
+2. **How you measure "pressure" matters.** In rush, counting stopped vehicles per lane (`queue`, 36 s avg wait)
+   beats counting all vehicles per lane (`lane`, 43 s) and the textbook per-movement count (`movement`, 50 s).
+3. **Max-pressure starves light movements.** It has the best average wait off-peak and at peak, but its worst
+   vehicle waits 2–3× longer than under actuated (401 s vs 186 s in rush). There is no cycle or max-red, so
+   a left-turn queue can sit while through queues keep winning. That's the motivation for the max-red
+   constraint in Phase 5, and RL agents will be judged on max wait too, not just the average.
+
+## Phase 2 results: RL on one intersection
+
+All agents: 400 training episodes (1 h simulated each, about 290k decisions), the same network (2×128 MLP),
+trained on a random mix of the three scenarios. Evaluated greedily on the 10 held-out seeds.
+Full tables: `docs/phase2_results.md`. The five trained agents are in `checkpoints/phase2/`. Reproduce the table with:
+
+```powershell
+python scripts/evaluate.py signal.obs_wait=true --controllers webster actuated max_pressure dqn=checkpoints/phase2/dqn_wait_400.pt ppo_wait=checkpoints/phase2/ppo_wait_400.pt ppo_queue=checkpoints/phase2/ppo_queue_400.pt ppo_pressure=checkpoints/phase2/ppo_pressure_400.pt ppo_wait+obs=checkpoints/phase2/ppo_wait_obswait_400.pt
+```
+
+(`signal.obs_wait=true` is needed for the last agent. The others just ignore the extra features.)
+
+**Average wait per vehicle (s), mean of 10 seeds**
+
+| Controller | Off-peak | Peak | Rush |
+|---|---|---|---|
+| actuated | 11.1 | 18.0 | **31.4** |
+| max_pressure | **8.7** | **14.6** | 36.2 |
+| DQN (waiting-time reward) | 9.4 | 16.1 | 36.3 |
+| PPO (waiting-time reward) | 9.9 | 15.2 | 34.6 |
+| PPO (queue reward) | 11.4 | 15.3 | **31.3** |
+| PPO (pressure reward) | 12.9 | 15.9 | 32.3 |
+| PPO (waiting time + wait in observation) | 14.0 | 17.2 | 33.9 |
+
+**Paired verdict against the best baseline** (95% CI on the same seeds):
+
+| Scenario | Best RL agent | Δ avg wait | Verdict |
+|---|---|---|---|
+| Off-peak | DQN | +0.6 s [+0.3, +1.0] vs max-pressure | worse |
+| Peak | PPO, waiting time | +0.5 s [+0.3, +0.7] vs max-pressure | worse (P95: tie) |
+| Rush | PPO, queue | −0.1 s [−2.0, +1.8] vs actuated | tie |
+
+![Learning curves, PPO vs DQN](docs/curves_algos.png)
+![Reward ablation](docs/curves_rewards.png)
+
+### What Phase 2 shows
+
+1. **The agents learn real control from scratch, but a single intersection is a hard place to beat
+   max-pressure.** Every RL agent beats fixed-time and Webster, and the best ones beat actuated off-peak and at
+   peak. None is statistically better than the best baseline yet: on one isolated junction, max-pressure is
+   close to optimal for average delay. RL's expected advantage is coordination across intersections
+   (Phases 3–4), where no simple local rule is optimal.
+2. **No reward wins everywhere.** Waiting time is best in light traffic, queue length is best in rush
+   (tying actuated). Pressure learns slowest and is never best. The reward is a real design choice, not a detail.
+3. **PPO is far more stable than DQN.** It reaches baseline-level performance in about 60 episodes;
+   DQN's validation score swings by 20–40 s until episode 300 (see curves). DQN ends close: it is the best RL
+   agent off-peak.
+4. **Showing the agent waiting times trades average delay for fairness.** With each lane's longest wait in the
+   observation, the worst-off vehicle waits much less (peak max wait 108 s vs 158 s, rush 191 s vs 299 s, and the
+   best P95 of any controller at peak), but average wait rises. RL agents without it starve lanes like
+   max-pressure does (max wait 2–3× actuated's). That's the gap Phase 5's safety constraints exist to close.
+5. **A single validation seed lies.** On seed 900, PPO looked clearly better than the baselines in rush; on 10
+   held-out seeds it is worse. That's why model selection uses one seed but the verdicts use 10 paired seeds.

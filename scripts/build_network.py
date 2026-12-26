@@ -1,0 +1,36 @@
+"""Generate the network and all demand scenarios from the config.
+
+    python scripts/build_network.py
+    python scripts/build_network.py --config configs/single_intersection.yaml network.lanes=3
+"""
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from atsc.config import load_config  # noqa: E402
+from atsc.networks.build import build_routes, build_single_intersection  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="configs/single_intersection.yaml")
+    ap.add_argument("overrides", nargs="*", help="key.sub=value overrides")
+    args = ap.parse_args()
+    cfg = load_config(args.config, args.overrides)
+
+    out = Path(cfg.network.out_dir)
+    if cfg.network.type != "single_intersection":
+        raise SystemExit(f"network type '{cfg.network.type}' arrives in a later phase")
+    net = build_single_intersection(out, cfg.network)
+    print(f"network  -> {net}")
+
+    for name, sc in cfg.demand.scenarios.items():
+        demand = {"arm_vph": sc.get("arm_vph", cfg.demand.arm_vph), "turn_probs": cfg.demand.turn_probs, "profile": sc.profile}
+        rou = build_routes(out, demand, name)
+        print(f"routes   -> {rou}")
+
+
+if __name__ == "__main__":
+    main()

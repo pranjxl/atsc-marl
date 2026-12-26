@@ -1,0 +1,107 @@
+# Phase 0/1 scenario: one 4-way signalised intersection.
+# Override anything from the command line, e.g.  python scripts/run_random.py env.gui=true seed=3
+
+seed: 0
+run_dir: runs
+
+network:
+  type: single_intersection
+  out_dir: nets/single
+  arm_length: 300        # m
+  lanes: 3               # per direction: right | straight | left (dedicated) -> 4 green phases
+  dedicated_turn_lanes: true
+  speed: 13.89           # m/s (50 km/h)
+  yellow_time: 3         # used only for netconvert's default program
+  default_green: 30
+  left_green: 10
+
+demand:
+  # base vehicles/hour entering on each arm (N-S is the major road)
+  arm_vph: {N: 600, S: 600, E: 300, W: 300}
+  turn_probs: {straight: 0.6, left: 0.2, right: 0.2}
+  scenarios:
+    off_peak:
+      profile: [[0, 3600, 0.6]]
+    peak:                 # ramps up, peaks, then eases off
+      profile: [[0, 900, 0.8], [900, 2700, 1.4], [2700, 3600, 1.0]]
+    rush:                 # near-saturated, directional (heavy inbound from N); a scenario may override arm_vph
+      arm_vph: {N: 800, S: 500, E: 350, W: 250}
+      profile: [[0, 900, 0.9], [900, 2700, 1.6], [2700, 3600, 1.0]]
+
+env:
+  net_file: nets/single/single.net.xml
+  route_file: nets/single/peak.rou.xml
+  episode_seconds: 3600
+  gui: false
+  gui_delay_ms: 50
+  use_libsumo: true      # ~20x faster than traci; auto-off when gui=true. One sim per process.
+  time_to_teleport: 300
+
+signal:
+  delta_time: 5          # s between decisions
+  yellow_time: 3         # s
+  min_green: 10          # s
+  reward: diff_waiting_time   # diff_waiting_time | queue | pressure
+  obs_wait: false        # add per-lane head-of-queue waiting time to the observation
+  obs_wait_norm: 120     # s, waiting time that maps to 1.0
+  protected_turns_only: true  # drop permissive 'g' movements -> conflict-free phases (no box deadlock)
+
+# Phase 1 baselines -----------------------------------------------------------
+# Green phase order (from netconvert): 0 N-S through, 1 N-S protected left,
+#                                      2 E-W through, 3 E-W protected left
+baselines:
+  fixed_time:
+    greens: [30, 10, 30, 10]     # s, a typical untuned default plan
+  webster:
+    saturation_flow: 1800        # veh/h/lane
+    startup_lost_time: 2         # s per phase (plus yellow)
+    max_cycle: 150
+  actuated:
+    detector_distance: 30        # m, virtual loop zone before the stop line
+    max_green: [50, 20, 40, 20]  # s, per phase
+  max_pressure:
+    mode: queue                  # queue | lane | movement  (variants also available as
+                                 # controllers max_pressure_lane / max_pressure_movement)
+
+eval:
+  controllers: [random, fixed_time, webster, actuated, max_pressure]
+  scenarios: [off_peak, peak, rush]
+  seeds: 10                      # episodes per (controller, scenario), seeds 1000..1009
+  seed_offset: 1000              # eval seeds kept apart from future training seeds
+  workers: 4
+
+# Phase 2 RL -----------------------------------------------------------------
+train:
+  seed: 0
+  episodes: 150                  # 1 h simulated each, ~720 decisions -> ~108k transitions
+  scenarios: [off_peak, peak, rush]   # each episode samples one (curriculum-free mix)
+  val_every: 10
+  val_seed: 900                  # validation seed, separate from eval seeds (1000+)
+  tensorboard: false
+
+agents:
+  dqn:
+    lr: 0.0005
+    gamma: 0.99                  # per decision (~5 s) -> horizon ~ 100 decisions / ~8 min
+    batch_size: 64
+    buffer_size: 50000
+    learning_starts: 1000
+    train_freq: 1
+    target_update: 500           # gradient steps between hard target syncs
+    eps_start: 1.0
+    eps_end: 0.05
+    eps_decay_steps: 30000
+    hidden: [128, 128]
+    dueling: true
+    double: true
+  ppo:
+    lr: 0.0003
+    gamma: 0.99
+    gae_lambda: 0.95
+    clip: 0.2
+    epochs: 10
+    minibatch: 256
+    rollout_steps: 2048
+    ent_coef: 0.01
+    vf_coef: 0.5
+    hidden: [128, 128]
