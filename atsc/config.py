@@ -57,10 +57,24 @@ def apply_overrides(cfg: Config, overrides: Iterable[str]) -> Config:
     return cfg
 
 
-def load_config(path: str | Path, overrides: Iterable[str] | None = None) -> Config:
+def _deep_merge(base: dict, child: dict) -> dict:
+    out = dict(base)
+    for k, v in child.items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def _read(path: Path) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
-    return apply_overrides(Config(data), overrides or [])
+    base = data.pop("base", None)
+    if base:  # `base: other.yaml` (relative to this file) - child values win, dicts merge recursively
+        data = _deep_merge(_read(path.parent / base), data)
+    return data
+
+
+def load_config(path: str | Path, overrides: Iterable[str] | None = None) -> Config:
+    return apply_overrides(Config(_read(Path(path))), overrides or [])
 
 
 def save_config(cfg: Config, path: str | Path) -> None:

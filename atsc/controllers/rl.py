@@ -20,4 +20,6 @@ class RLController(Controller):
                 raise ValueError(f"{self.name}: checkpoint expects obs_dim={d}, env gives {len(o)} "
                                  "(trained with signal.obs_wait=true? evaluate with the same setting)")
         # optional features are appended at the end, so an agent trained without them sees a prefix
-        return {a: self.agent.act(o[:d], greedy=True, agent_id=a) for a, o in obs.items()}
+        if not obs:
+            return {}
+        return self.agent.act_batch({a: o[:d] for a, o in obs.items()}, greedy=True)

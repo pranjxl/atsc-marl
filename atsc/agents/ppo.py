@@ -62,6 +62,21 @@ class PPOAgent:
             self._last[agent_id] = (float(dist.log_prob(a).item()), float(self.critic(o).item()))
             return int(a.item())
 
+    def act_batch(self, obs: dict, greedy: bool = False) -> dict:
+        """One forward pass for every agent that must act (parameter sharing)."""
+        ids = list(obs)
+        with torch.no_grad():
+            o = torch.as_tensor(np.stack([obs[a] for a in ids]))
+            dist = self._dist(o)
+            if greedy:
+                return {a: int(x) for a, x in zip(ids, dist.probs.argmax(1).tolist())}
+            acts = dist.sample()
+            logp = dist.log_prob(acts).tolist()
+            vals = self.critic(o).squeeze(1).tolist()
+        for a, lp, v in zip(ids, logp, vals):
+            self._last[a] = (lp, v)
+        return {a: int(x) for a, x in zip(ids, acts.tolist())}
+
     # ---------------------------------------------------------------- learning
     def observe(self, o, a, r, o2, done: bool = False, agent_id="C", truncated: bool = False) -> dict:
         h = self.hp

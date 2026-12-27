@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from atsc.config import load_config  # noqa: E402
 from atsc.networks.build import build_routes, build_single_intersection  # noqa: E402
+from atsc.networks.grid import build_grid, build_grid_routes  # noqa: E402
 
 
 def main():
@@ -21,8 +22,15 @@ def main():
     cfg = load_config(args.config, args.overrides)
 
     out = Path(cfg.network.out_dir)
+    if cfg.network.type == "grid":
+        net = build_grid(out, cfg.network)
+        print(f"network  -> {net}")
+        for name, sc in cfg.demand.scenarios.items():
+            demand = {**{k: v for k, v in cfg.demand.items() if k != "scenarios"}, **sc}
+            print(f"routes   -> {build_grid_routes(out, cfg.network, demand, name)}")
+        return
     if cfg.network.type != "single_intersection":
-        raise SystemExit(f"network type '{cfg.network.type}' arrives in a later phase")
+        raise SystemExit(f"unknown network type '{cfg.network.type}'")
     net = build_single_intersection(out, cfg.network)
     print(f"network  -> {net}")
 

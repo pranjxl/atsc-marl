@@ -8,8 +8,8 @@ PyTorch implementations of DQN, PPO, MAPPO and Lagrangian PPO (no Stable-Baselin
 | 0 | Setup, config system, network generator, TraCI env, random agent | ✅ |
 | 1 | Baselines (fixed-time, Webster, actuated, max-pressure) + evaluation harness | ✅ |
 | 2 | Single-agent DQN + PPO from scratch, reward ablation, paired evaluation | ✅ |
-| 3 | Grid networks, independent learners with parameter sharing | ⏳ |
-| 4 | MAPPO (centralised critic), neighbour communication | |
+| 3 | 2×2 and 4×4 grids, independent learners sharing one network (IPPO / IDQN) | ✅ |
+| 4 | MAPPO (centralised critic), neighbour communication | ⏳ |
 | 5 | Safety shield + Lagrangian PPO + emergency pre-emption | |
 | 6 | Real OSM network, robustness tests | |
 | 7 | Dashboard, report | |
@@ -33,7 +33,7 @@ python scripts/run_controller.py --controller actuated env.gui=true   # watch an
 python scripts/run_controller.py --controller webster --scenario rush
 python scripts/evaluate.py                                        # full baseline table (150 episodes)
 python scripts/evaluate.py eval.workers=8                         # use more cores
-python -m pytest -q                                               # 21 tests
+python -m pytest -q                                               # 29 tests
 ```
 
 Controllers: `random`, `fixed_time`, `webster`, `actuated`, `max_pressure`, and the ablation variants
@@ -57,6 +57,18 @@ and its config. Seeds never overlap: training 0–399, validation 900, evaluatio
 `evaluate.py` now also prints a **paired comparison**: each controller vs. the best baseline on the same
 seeds, with a 95% confidence interval, and a verdict of better / worse / tie.
 
+## Grids (Phase 3)
+
+```powershell
+python scripts/build_network.py --config configs/grid2x2.yaml
+python scripts/build_network.py --config configs/grid4x4.yaml
+python scripts/run_controller.py --config configs/grid2x2.yaml --controller actuated env.gui=true
+python scripts/train.py --config configs/grid4x4.yaml --algo ppo           # ~30 min on one core
+python scripts/evaluate.py --config configs/grid4x4.yaml --controllers actuated max_pressure ippo=checkpoints/phase3/g4_ppo.pt
+```
+
+`configs/grid*.yaml` start with `base: single_intersection.yaml` and override only what differs.
+
 ## Layout
 
 ```
@@ -69,6 +81,7 @@ atsc/
   agents/ppo.py          PPO-clip, GAE, truncation bootstrapping, reward scaling, multi-agent streams
   agents/common.py       MLP, running stats, save/load
   training.py            training loop (multi-agent API, ready for parameter sharing)
+  networks/grid.py       N×M grid generator + boundary-to-boundary demand
   networks/build.py      generates the intersection (netconvert) and Bernoulli-arrival demand
   env/traffic_signal.py  one signal = one agent: phases, yellow insertion, min-green, obs, reward
   env/sumo_env.py        multi-agent env with a PettingZoo-parallel-style API
@@ -223,3 +236,53 @@ python scripts/evaluate.py signal.obs_wait=true --controllers webster actuated m
    max-pressure does (max wait 2–3× actuated's). That's the gap Phase 5's safety constraints exist to close.
 5. **A single validation seed lies.** On seed 900, PPO looked clearly better than the baselines in rush; on 10
    held-out seeds it is worse. That's why model selection uses one seed but the verdicts use 10 paired seeds.
+
+## Phase 3 results: grids with independent learners
+
+**Setup.** Every signal is an agent. All signals have identical lanes and phases, so one network controls
+all of them (**parameter sharing**): every junction's experience trains the same weights, and each signal
+acts on its own local observation. Junctions are 250 m apart, so queues can spill back into the junction
+upstream. Training: 2×2 for 200 episodes, 4×4 for 150 (each 1 h simulated). Same 10 held-out seeds as before.
+
+Also tested: the **Phase 2 single-intersection PPO run unchanged at every junction** ("transfer"), to see how
+much grid training adds.
+
+**Average wait per vehicle (s), mean of 10 seeds.** Bold = statistically better than the best baseline (paired 95% CI).
+
+| | 2×2 off-peak | 2×2 peak | 2×2 rush | 4×4 off-peak | 4×4 peak | 4×4 rush |
+|---|---|---|---|---|---|---|
+| actuated | 18.5 | 34.8 | 53.3 | 28.2 | 56.7 | 90.7 |
+| max_pressure | 17.3 | 29.4 | 53.7 | 30.0 | 51.2 | 94.5 |
+| transfer (single-junction PPO) | **16.6** | **27.3** | 55.3 | 28.1 | **45.1** | 104.3 |
+| shared DQN (IDQN) | **15.8** | 28.8 | 55.8 | 29.3 | **49.0** | 111.1 |
+| shared PPO (IPPO) | 18.0 | **27.2** | 51.4 | 32.7 | **44.8** | 81.1 ⚠ |
+
+⚠ = see "teleports" below; not counted as a win. Full tables with P95 / max wait / teleports and the paired
+comparisons: `docs/phase3_grid2x2_results.md`, `docs/phase3_grid4x4_results.md`. Checkpoints: `checkpoints/phase3/`.
+
+![4x4 learning curves](docs/curves_grid4x4.png)
+
+### What Phase 3 shows
+
+1. **RL now beats the baselines, at peak.** On the 4×4 grid at peak, shared PPO cuts average wait by
+   **6.3 s (−12%) vs max-pressure** [95% CI −7.2, −5.4] and P95 wait by 10 s. On 2×2 it's −2.2 s.
+   Shared DQN beats max-pressure on 2×2 off-peak (−1.5 s) and has the best 4×4 peak P95 (−20 s). That's
+   the first statistically real RL win in the project. Phase 2's single junction never got one.
+2. **Parameter sharing makes multi-agent training cheap.** 16 signals feed one network, so the 4×4 agent
+   reached baseline level in about 20 episodes, faster than the single intersection did.
+3. **But independent learners barely use the network structure.** The single-junction policy, never trained
+   on a grid, is almost as good as grid-trained PPO at peak (45.1 vs 44.8 s on 4×4). Each agent optimises
+   its own junction and treats neighbours as part of the environment. Nothing in training rewards helping
+   the next junction downstream.
+4. **Non-stationarity shows up where junctions interact most.** In rush, queues reach the neighbouring
+   junctions, so each agent's environment is mostly the other agents, and they're all changing. 4×4 PPO's
+   rush validation score swings between 80 s and 122 s over training while off-peak and peak stay flat
+   (curve above). Shared DQN, which learns from replayed experience generated by older policies of its
+   neighbours, collapses in 4×4 rush (111 ± 22 s, worst of all RL agents) despite being competitive at peak.
+   This is the problem Phase 4's centralised critic targets.
+5. **Teleports: RL agents cause spillback gridlock that the averages hide.** In 4×4 rush, shared PPO triggers
+   48 teleports per episode (actuated: 0) and its worst vehicle waits 956 s (actuated: 478 s). SUMO moves a
+   vehicle stuck for 300 s forward along its route, which removes its worst delay from the statistics. So
+   PPO's −9.6 s in rush is not a real win. Phase 5's spillback constraint (don't send traffic into a full
+   downstream link) and max-red constraint target exactly this. From Phase 5 on, teleports will count as a
+   constraint violation.

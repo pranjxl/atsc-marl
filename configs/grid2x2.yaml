@@ -1,0 +1,38 @@
+# Phase 3: 2x2 grid - every signal is an agent. Inherits everything else from single_intersection.yaml.
+base: single_intersection.yaml
+
+network:
+  type: grid
+  out_dir: nets/grid2x2
+  rows: 2
+  cols: 2
+  spacing: 250          # m between neighbouring junctions
+  arm_length: 250       # m from boundary to the first junction
+
+demand:
+  ns_vph: 450           # per N/S boundary road (N-S is the major direction)
+  ew_vph: 300           # per W/E boundary road
+  p_straight: 0.6
+  scenarios:
+    off_peak:
+      profile: [[0, 3600, 0.6]]
+    peak:
+      profile: [[0, 900, 0.8], [900, 2700, 1.4], [2700, 3600, 1.0]]
+    rush:               # heavy and directional: inbound from the north
+      side_scale: {N: 1.4, S: 0.9, E: 1.0, W: 1.0}
+      profile: [[0, 900, 0.9], [900, 2700, 1.6], [2700, 3600, 1.0]]
+
+env:
+  net_file: nets/grid2x2/grid.net.xml
+  route_file: nets/grid2x2/peak.rou.xml
+
+eval:
+  controllers: [random, fixed_time, actuated, max_pressure]   # Webster needs a single-junction demand table
+
+train:
+  episodes: 200
+
+agents:
+  ppo:
+    rollout_steps: 8192   # transitions from all signals per update
+    minibatch: 512

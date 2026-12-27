@@ -97,6 +97,18 @@ class DQNAgent:
         with torch.no_grad():
             return int(self.q(torch.as_tensor(obs).unsqueeze(0)).argmax(1).item())
 
+    def act_batch(self, obs: dict, greedy: bool = False) -> dict:
+        """One forward pass for every agent that must act (parameter sharing)."""
+        ids = list(obs)
+        with torch.no_grad():
+            q = self.q(torch.as_tensor(np.stack([obs[a] for a in ids])))
+        best = q.argmax(1).tolist()
+        out = {}
+        for a, b in zip(ids, best):
+            explore = not greedy and self.rng.random() < self.epsilon
+            out[a] = int(self.rng.integers(self.n_actions)) if explore else int(b)
+        return out
+
     # ---------------------------------------------------------------- learning
     def observe(self, o, a, r, o2, done: bool = False, agent_id="C", truncated: bool = False) -> dict:
         # truncation (time limit) is NOT terminal: store done=0 so the target bootstraps

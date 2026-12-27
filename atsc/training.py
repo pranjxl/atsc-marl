@@ -36,9 +36,8 @@ def run_training_episode(env, agent, seed: int) -> tuple[dict, float, dict]:
     pending = {}  # agent_id -> (obs, action) waiting for its outcome
     ep_return, logs = 0.0, {}
     while env.agents:
-        actions = {}
+        actions = agent.act_batch(obs)
         for a, o in obs.items():
-            actions[a] = agent.act(o, agent_id=a)
             pending[a] = (o, actions[a])
         obs, rew, term, trunc, info = env.step(actions)
         for a, o2 in obs.items():
@@ -76,8 +75,15 @@ def train(cfg: Config, algo: str, out_dir: Path, log=None) -> Path:
     probe = envs[scenarios[0]]
     a0 = probe.possible_agents[0]
     hp = dict(cfg.agents[algo])
+    # Agents count transitions, and one decision of N signals = N transitions. Scale the schedules
+    # that are meant per *decision* so they mean the same thing on 1 or 16 intersections.
+    n = len(probe.possible_agents)
     if algo == "ppo":
-        hp["total_steps"] = int(t.episodes) * 720  # ~720 decisions per 1 h episode, for lr annealing
+        hp["total_steps"] = int(t.episodes) * 720 * n  # ~720 decisions per 1 h episode, for lr annealing
+    else:
+        for k in ("eps_decay_steps", "learning_starts", "train_freq"):
+            hp[k] = int(hp[k]) * n
+    log(f"{algo} | {n} agent(s) sharing one network | obs {probe.obs_dims[a0]} | actions {probe.n_actions[a0]}")
     agent = make_agent(algo, probe.obs_dims[a0], probe.n_actions[a0], hp, int(t.seed))
 
     rng = np.random.default_rng(int(t.seed))
