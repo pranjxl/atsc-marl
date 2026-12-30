@@ -17,7 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from atsc.config import load_config, save_config  # noqa: E402
-from atsc.evaluation import evaluate, label_of, markdown_table, paired_comparison, summarize  # noqa: E402
+from atsc.evaluation import (evaluate, label_of, markdown_table, paired_comparison, safety_table,  # noqa: E402
+                             summarize)
 
 
 def write_csv(path, rows):
@@ -67,8 +68,9 @@ def main():
     labels = [label_of(c) for c in controllers]
     table = markdown_table(summary, labels)
     paired = paired_comparison(rows, reference=args.reference)
-    (out / "results.md").write_text(table + "\n\n## Paired comparison (same seeds)\n\n" + paired,
-                                    encoding="utf-8")
+    safety = safety_table(summary, labels)
+    (out / "results.md").write_text(table + "\n\n## Paired comparison (same seeds)\n\n" + paired +
+                                    ("\n\n## Safety\n\n" + safety if safety else ""), encoding="utf-8")
 
     # queue time series for the first seed (used later by plots / dashboard)
     keys = [(c, s, seeds[0]) for s in scenarios for c in labels]
@@ -80,6 +82,9 @@ def main():
     print(table)
     print("Paired comparison (same seeds)\n")
     print(paired)
+    if safety:
+        print("Safety\n")
+        print(safety)
     print(f"saved -> {out}")
 
 

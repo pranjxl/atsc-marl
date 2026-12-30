@@ -10,8 +10,8 @@ PyTorch implementations of DQN, PPO, MAPPO and Lagrangian PPO (no Stable-Baselin
 | 2 | Single-agent DQN + PPO from scratch, reward ablation, paired evaluation | ✅ |
 | 3 | 2×2 and 4×4 grids, independent learners sharing one network (IPPO / IDQN) | ✅ |
 | 4 | MAPPO (neighbour critic) + cooperative reward, factorial study, green-wave analysis | ✅ |
-| 5 | Safety shield + Lagrangian PPO + emergency pre-emption | ⏳ |
-| 6 | Real OSM network, robustness tests | |
+| 5 | Safety spec, shield (action masking), Lagrangian PPO, ambulance pre-emption | ✅ |
+| 6 | Real OSM network, robustness tests | ⏳ |
 | 7 | Dashboard, report | |
 
 ## Setup (Windows, PowerShell)
@@ -33,7 +33,7 @@ python scripts/run_controller.py --controller actuated env.gui=true   # watch an
 python scripts/run_controller.py --controller webster --scenario rush
 python scripts/evaluate.py                                        # full baseline table (150 episodes)
 python scripts/evaluate.py eval.workers=8                         # use more cores
-python -m pytest -q                                               # 34 tests
+python -m pytest -q                                               # 41 tests
 ```
 
 Controllers: `random`, `fixed_time`, `webster`, `actuated`, `max_pressure`, and the ablation variants
@@ -77,6 +77,17 @@ python scripts/train.py --config configs/grid4x4.yaml --algo ppo signal.neighbor
 python scripts/evaluate.py --config configs/grid4x4.yaml --reference ippo --controllers ippo=checkpoints/phase3/g4_ppo.pt mappo=checkpoints/phase4/g4_mappo.pt
 python scripts/analyze_coordination.py --config configs/grid4x4.yaml --scenario peak --controllers max_pressure ippo=checkpoints/phase3/g4_ppo.pt mappo=checkpoints/phase4/g4_mappo.pt
 ```
+
+## Safety (Phase 5)
+
+```powershell
+python scripts/build_network.py --config configs/safety4x4.yaml          # 4x4 grid + 12 ambulances/h
+python scripts/evaluate.py --config configs/safety4x4.yaml --controllers actuated actuated+shield shield_lag=checkpoints/phase5/s_shield_lag.pt+shield
+python scripts/train.py --config configs/safety4x4.yaml --algo ppo signal.neighbor_reward_weight=0.5 signal.shield.enabled=true agents.ppo.lagrangian=true
+python scripts/run_controller.py --config configs/safety4x4.yaml --controller actuated signal.shield.enabled=true env.gui=true
+```
+
+Append `+shield` to any controller to run it with the shield, or `+timing` for the timing rules only.
 
 ## Layout
 
@@ -356,3 +367,89 @@ Against the best baseline, every coordinated variant beats max-pressure at peak 
    extension; Phase 5's constraints come first.
 4. **Caveat: one training seed per cell.** Differences around 1 s between RL variants may be training luck;
    the scenario-level gaps (7–8 s vs max-pressure, −40% teleports) are far larger than that.
+
+## Phase 5 results: safety constraints
+
+**The spec** (`signal.safety` in `configs/safety4x4.yaml`) is measured for **every** controller:
+
+| Rule | Requirement | Kind |
+|---|---|---|
+| all-red | 2 s all-red after every yellow before a conflicting green | hard, timing |
+| pedestrians | a through phase stays green ≥ 15 s (19 m crossing at 1.2 m/s + start-up) | hard, timing |
+| max-red | no movement with a stopped vehicle is held red > 90 s | hard |
+| spillback | no green into a link between junctions that is ≥ 85% full | hard |
+| pre-emption | an ambulance ≤ 150 m from the stop line gets the green for its movement | hard |
+| starvation cost | vehicles stopped > 60 s on my approaches, per decision (budget 0.15) | soft (Lagrangian) |
+| spillback cost | my downstream links ≥ 85% full, per decision (budget 0.01) | soft (Lagrangian) |
+
+Pedestrians are modelled as a timing requirement, not simulated walkers. Ambulances (12/h) obey signals:
+they only get through faster if the controller pre-empts for them.
+
+**How it's enforced.** The **shield** turns the rules into an action mask at every decision. In order of
+precedence: holds (min-green, pedestrian green) > ambulance pre-emption > max-red (forced switch, triggered
+early enough to cover the worst-case hold) > spillback (mask out phases feeding full links). The mask is never
+empty, and all-red is inserted by the signal state machine. Baselines get the same shield as an override
+(`+shield`). RL agents see the mask: forbidden phases get zero probability in training and at test time.
+**Lagrangian PPO** adds one cost critic per soft constraint and a multiplier λₖ updated by dual ascent:
+λ grows while the average cost is over budget, and the policy optimises (A_reward − Σλₖ A_costₖ) / (1 + Σλₖ).
+
+**Results, 4×4 grid, 10 held-out seeds.** Full tables: `docs/phase5_results.md`, `docs/phase5_paired.md`.
+Agents: *IPPO + co-op* is the Phase 4 agent (trained without safety), *shield-trained* and
+*shield + Lagrangian* were trained with the shield on, and *timing + Lagrangian* had only the timing rules
+enforced and had to learn max-red and spillback from costs (120 episodes each).
+
+**Peak: violations per hour vs efficiency**
+
+| Controller | Avg wait (s) | No all-red | Ped cut short | Max-red > 90 s | Teleports | Waits > 120 s | Ambulance wait (s) |
+|---|---|---|---|---|---|---|---|
+| actuated | 56.5 | 3072 | 682 | 7 | 0 | 6.5% | 57.6 |
+| max_pressure | 50.6 | 4196 | 3024 | 137 | 4.6 | 5.4% | 42.6 |
+| IPPO + co-op (unconstrained) | **43.2** | 3976 | 2372 | 152 | 9.7 | 3.9% | 35.9 |
+| actuated + shield | 80.2 | **0** | **0** | 2 | **0** | 19.8% | 14.0 |
+| max_pressure + shield | 74.6 | **0** | **0** | 5 | **0** | 14.4% | 14.7 |
+| IPPO + co-op + shield | 66.9 | **0** | **0** | 8 | **0** | 10.3% | 11.9 |
+| shield-trained | 65.9 | **0** | **0** | 8 | **0** | 10.2% | **10.9** |
+| **shield + Lagrangian** | **65.2** | **0** | **0** | 7 | **0** | **9.0%** | **10.9** |
+| timing + Lagrangian (no max-red / spillback shield) | 75.8 | **0** | **0** | 87 | 3.0 | 12.3% | 14.5 |
+
+**Rush** (near-saturated; the safe timing removes capacity): shielded IPPO + co-op 133.0 s, max_pressure +
+shield 145.3 s, actuated + shield 177.5 s; teleports 2.2 / 6.0 / 14.3. Unconstrained IPPO + co-op: 73.4 s but
+234 max-red violations and 37 teleports.
+
+**Where the cost comes from** (IPPO + co-op at peak, one shield rule on at a time; unconstrained 43.2 s):
+
+| Rule alone | Avg wait (s) | Effect |
+|---|---|---|
+| all-red | 64.4 (+21.2) | 2 s lost on every switch, and this agent switches ~250×/h per signal |
+| pedestrian green | 44.7 (+1.5) | |
+| max-red | 45.3 (+2.1) | max-red violations 152 → **0** |
+| spillback | 43.2 (+0.0) | links rarely fill at peak |
+| pre-emption | 43.4 (+0.2) | ambulance wait 36 → 11 s |
+
+### What Phase 5 shows
+
+1. **Every controller is unsafe by this spec, including the classic ones.** Without all-red clearance every
+   switch releases a conflicting stream immediately (2,600–4,200 times per hour), and pedestrian greens are cut
+   short hundreds to thousands of times. The shield brings all timing violations to **exactly 0** for every
+   controller, cuts max-red violations by 95% (152 → 8 at peak), and removes peak gridlock (teleports 0).
+2. **Safety is expensive, and almost all of the cost is clearance time.** Shielded controllers wait 40–70% longer
+   at peak. The rule ablation puts 21 s of that on the 2 s all-red: an agent trained without it switches every
+   ~14 s, so clearance eats a large share of every cycle. Max-red costs 2 s, pedestrians 1.5 s, pre-emption almost nothing.
+3. **Under the same rules, RL still wins.** Against shielded max-pressure on the same seeds:
+   shield + Lagrangian **−9.3 s (−12%) at peak** [95% CI −10.4, −8.2], with 37% fewer vehicles waiting over
+   2 minutes. In rush, shielded IPPO + co-op is **−12.3 s** [−22.1, −2.4] with a third of the teleports. This is
+   the result that matters: a fair, safe comparison.
+4. **Training under the shield helps only a little.** Shield-trained agents learned to switch somewhat less
+   (≈ 175 vs 187 switches per signal per hour) and match or slightly beat the masked Phase 4 agent at peak
+   (65.2–65.9 vs 66.9 s), but not in rush. A masked policy keeps most of its unconstrained skill.
+5. **Soft constraints are not guarantees.** With max-red and spillback left to the Lagrangian, the agent breaks
+   max-red 87 times per hour at peak (shield: 7–8) and gridlocks in rush (31 teleports). λ for starvation rose to
+   4.9 and still couldn't meet the 0.15 budget in rush. The multipliers enforce constraints *on average* over
+   training, not at every decision. Combining the two works best: the shield holds the hard limits and the
+   Lagrangian cost lowers how often the shield has to act (best avg wait and fewest long waits at peak).
+6. **Pre-emption is close to free.** Ambulance waits fall 3–4× (peak: 36–58 s → 11–15 s) for 0.2 s of everyone
+   else's average wait.
+7. **What remains in rush is a capacity problem, not a control bug.** With 5 s lost per switch and 15 s
+   pedestrian minimums, the rush demand exceeds what a safe signal can serve. Every safe controller has some
+   max-red violations and teleports there. A guarantee would need demand management (gating at the grid edge)
+   or longer cycles; that's a Phase 6 robustness question.

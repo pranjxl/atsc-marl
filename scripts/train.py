@@ -27,7 +27,7 @@ def main():
     ap.add_argument("--algo", choices=["dqn", "ppo", "mappo"], required=True)
     ap.add_argument("--name", default=None, help="run folder name (default: algo_reward_time)")
     ap.add_argument("overrides", nargs="*")
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args()  # overrides may sit before or after --name / --algo
     cfg = load_config(args.config, args.overrides)
     name = args.name or f"{args.algo}_{cfg.signal.reward}_{time.strftime('%Y%m%d_%H%M%S')}"
     best = train(cfg, args.algo, Path(cfg.run_dir) / name)

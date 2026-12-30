@@ -42,6 +42,12 @@ class SumoEnv:
         self.critic_obs = bool(e.get("critic_obs", False))
         self.track_stops = bool(e.get("track_stops", False))  # count stops per vehicle (analysis only)
         self.nbr_weight = float(cfg["signal"].get("neighbor_reward_weight", 0.0))
+        # Phase 5: safety spec (always measured), shield (enforced when enabled), costs (Lagrangian RL)
+        sig_cfg = cfg["signal"]
+        self.spec = dict(sig_cfg.get("safety", {}) or {})
+        self.shield_on = bool((sig_cfg.get("shield", {}) or {}).get("enabled", False))
+        self.costs_on = bool(e.get("costs", False))
+        self.masks: dict = {}
         self.label = f"sim{next(_label_counter)}"
         self.conn = None
         self.signals: dict[str, TrafficSignal] = {}
@@ -99,6 +105,12 @@ class SumoEnv:
             for tid in self.conn.trafficlight.getIDList()
         }
         self._find_neighbours()
+        approach = {ln for s in self.signals.values() for ln in s.lanes}
+        for s in self.signals.values():
+            s.internal_out = [ln for ln in s.out_lanes if ln in approach]
+        self._internal = sorted({ln for s in self.signals.values() for ln in s.internal_out})
+        self._internal_len = {ln: self.conn.lane.getLength(ln) for ln in self._internal}
+        self._edge_sig = {e: a for a, s in self.signals.items() for e in s.in_edges}
 
     # -------------------------------------------------------------- topology
     SLOTS = ("N", "E", "S", "W")
@@ -158,6 +170,14 @@ class SumoEnv:
 
     def _infos(self, acting, extra=None) -> dict:
         infos = {a: dict(extra or {}) for a in acting}
+        if self.shield_on:
+            for a in acting:
+                self.masks[a] = self.signals[a].action_mask()
+                infos[a]["action_mask"] = self.masks[a][0]
+        if self.costs_on:
+            cw = float(self.spec.get("cost_wait", 60))
+            for a in acting:
+                infos[a]["cost"] = self.signals[a].costs(cw)
         if self.critic_obs:
             cache = {a: s.observe() for a, s in self.signals.items()}
             for a in acting:
@@ -193,15 +213,25 @@ class SumoEnv:
         for a, act in actions.items():
             sig = self.signals[a]
             if sig.time_to_act(t):
-                sig.set_action(act, t)
+                forced = False
+                if self.shield_on and a in self.masks:
+                    mask, forced = self.masks[a]
+                    if not mask[int(act)]:
+                        # unsafe choice: take the only allowed phase if forced, else keep the current one
+                        act = int(np.argmax(mask)) if mask.sum() == 1 else sig.green_idx
+                        sig.interventions += 1
+                sig.set_action(act, t, force=forced)
 
         # advance 1 s at a time until some agent must act again (or episode ends)
+        preempt = self.shield_on and any("preempt" in s.rules for s in self.signals.values())
         while True:
             self.conn.simulationStep()
             t = self.sim_time
             for s in self.signals.values():
                 s.tick(t)
             self._update_metrics()
+            if preempt:
+                self._update_preemption(t)
             if t >= self.episode_seconds or any(s.time_to_act(t) for s in self.signals.values()):
                 break
 
@@ -225,6 +255,31 @@ class SumoEnv:
     def sim_time(self) -> float:
         return self.conn.simulation.getTime()
 
+    def _update_preemption(self, t: float) -> None:
+        """Tell each signal which phase an approaching ambulance needs; ask it to decide now."""
+        dist = float(self.spec.get("preempt_distance", 150))
+        for s in self.signals.values():
+            s.preempt_target = None
+        v = self.conn.vehicle
+        for ev in self._evs:
+            road = v.getRoadID(ev)
+            a = self._edge_sig.get(road)
+            if a is None:
+                continue
+            lane = v.getLaneID(ev)
+            if self.conn.lane.getLength(lane) - v.getLanePosition(ev) > dist:
+                continue
+            route, k = v.getRoute(ev), v.getRouteIndex(ev)
+            if k + 1 >= len(route):
+                continue
+            sig = self.signals[a]
+            target = next((i for i, mv in enumerate(sig.phase_edge_moves) if (road, route[k + 1]) in mv), None)
+            if target is None:
+                continue
+            sig.preempt_target = target
+            if target != sig.green_idx and not sig.is_yellow:
+                sig.next_action_time = min(sig.next_action_time, t)
+
     # ----------------------------------------------------------------- metrics
     def _reset_metrics(self) -> None:
         self._depart: dict[str, float] = {}      # vehicles currently in the network
@@ -237,12 +292,23 @@ class SumoEnv:
         self._halted: dict[str, bool] = {}
         self._stops: dict[str, int] = {}
         self._done_stops: list[int] = []
+        self._evs: set[str] = set()
+        self._ev_travel: list[float] = []
+        self._ev_wait: list[float] = []
+        self._spill_lane_s = 0
 
     def _update_metrics(self) -> None:
         c, t = self.conn, self.sim_time
         for v in c.simulation.getDepartedIDList():
             self._depart[v] = t
+            if c.vehicle.getTypeID(v) == "ambulance":
+                self._evs.add(v)
         for v in c.simulation.getArrivedIDList():
+            if v in self._evs:
+                self._evs.discard(v)
+                if v in self._depart:
+                    self._ev_travel.append(t - self._depart[v])
+                    self._ev_wait.append(self._wait.get(v, 0.0))
             if v in self._depart:
                 self._done_travel.append(t - self._depart.pop(v))
                 self._done_wait.append(self._wait.pop(v, 0.0))
@@ -261,6 +327,10 @@ class SumoEnv:
                     self._stops[v] = self._stops.get(v, 0) + 1
                 self._halted[v] = h
         self._queue_hist.append(sum(s.total_queue() for s in self.signals.values()))
+        if self._internal:
+            occ = float(self.spec.get("spill_occupancy", 0.85))
+            n = c.lane.getLastStepVehicleNumber
+            self._spill_lane_s += sum(1 for ln in self._internal if n(ln) * 7.5 / self._internal_len[ln] >= occ)
 
     def episode_metrics(self) -> dict:
         """Per-vehicle metrics.
@@ -284,6 +354,25 @@ class SumoEnv:
             "backlog": len(self.conn.simulation.getPendingVehicles()),
             **({"stops_per_veh": float(np.mean(self._done_stops)) if self._done_stops else 0.0}
                if self.track_stops else {}),
+            **self.safety_metrics(wait, t),
+        }
+
+    def safety_metrics(self, wait: list, t: float) -> dict:
+        """Constraint violations against the safety spec - measured whether or not the shield is on."""
+        sigs = self.signals.values()
+        long_wait = float(self.spec.get("long_wait", 120))
+        ev_t = self._ev_travel + [t - self._depart[v] for v in self._evs if v in self._depart]
+        ev_w = self._ev_wait + [self._wait.get(v, 0.0) for v in self._evs if v in self._depart]
+        return {
+            "v_all_red": sum(s.violations["all_red"] for s in sigs),     # greens with no clearance
+            "v_ped": sum(s.violations["ped"] for s in sigs),             # through greens cut short
+            "v_max_red": sum(s.violations["max_red"] for s in sigs),     # movements held red > max_red
+            "spill_lanes": self._spill_lane_s / max(t, 1.0),             # avg number of full internal lanes
+            "long_wait_pct": 100.0 * float(np.mean(np.array(wait) > long_wait)) if wait else 0.0,
+            "interventions": sum(s.interventions for s in sigs),
+            "ev_count": len(ev_t),
+            "ev_avg_wait": float(np.mean(ev_w)) if ev_w else 0.0,
+            "ev_avg_travel": float(np.mean(ev_t)) if ev_t else 0.0,
         }
 
     def queue_timeseries(self) -> list[float]:

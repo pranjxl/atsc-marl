@@ -14,13 +14,29 @@ from atsc.config import Config, apply_overrides
 
 METRICS = ["avg_wait", "p95_wait", "max_wait", "avg_travel_time", "avg_queue",
            "throughput", "teleports", "backlog"]
+SAFETY = ["v_all_red", "v_ped", "v_max_red", "spill_lanes", "long_wait_pct", "teleports",
+          "interventions", "ev_avg_wait"]
 LOWER_IS_BETTER = {"avg_wait", "p95_wait", "max_wait", "avg_travel_time", "avg_queue",
-                   "teleports", "backlog"}
+                   "teleports", "backlog", *SAFETY}
+
+
+SHIELD_SUFFIXES = {"+shield": None,                              # every rule in the config
+                   "+timing": ["all_red", "ped", "preempt"]}      # timing rules only (soft ones left to RL)
+
+
+def split_shield(spec: str):
+    """'x+shield' -> ('x', 'full'); 'x+timing' -> ('x', [rules]); 'x' -> ('x', False)."""
+    for suf, rules in SHIELD_SUFFIXES.items():
+        if spec.endswith(suf):
+            return spec[:-len(suf)], (rules if rules is not None else True)
+    return spec, False
 
 
 def label_of(spec: str) -> str:
-    """'ppo=runs/x/best.pt' -> 'ppo'; plain baseline names unchanged."""
-    return spec.split("=", 1)[0] if "=" in spec else spec
+    """'ppo=runs/x/best.pt' -> 'ppo'; 'ppo=x.pt+shield' -> 'ppo+shield'; baseline names unchanged."""
+    base, _ = split_shield(spec)
+    suffix = spec[len(base):]
+    return (base.split("=", 1)[0] if "=" in base else base) + suffix
 
 
 def scenario_cfg(cfg: Config, scenario: str) -> Config:
@@ -47,14 +63,19 @@ def _worker(job):
 
     torch.set_num_threads(1)
 
-    cfg_dict, name, scenario, seed = job
+    cfg_dict, spec, scenario, seed = job
+    name, shield = split_shield(spec)
     cfg = scenario_cfg(Config(cfg_dict), scenario)
+    if shield:
+        cfg = apply_overrides(cfg, ["signal.shield.enabled=true"])
+        if isinstance(shield, list):
+            cfg = apply_overrides(cfg, [f"signal.shield.rules=[{','.join(shield)}]"])
     env = SumoEnv(cfg)
     ctrl = make_controller(name, cfg, scenario=scenario, seed=seed)
     t0 = time.time()
     m, ts = run_episode(env, ctrl, seed)
     env.close()
-    m.update(controller=label_of(name), scenario=scenario, seed=seed, wall_s=round(time.time() - t0, 2))
+    m.update(controller=label_of(spec), scenario=scenario, seed=seed, wall_s=round(time.time() - t0, 2))
     return m, ts
 
 
@@ -87,7 +108,7 @@ def summarize(rows: list[dict]) -> list[dict]:
     for sc, ctl in keys:
         sel = [r for r in rows if r["scenario"] == sc and r["controller"] == ctl]
         row = {"scenario": sc, "controller": ctl, "episodes": len(sel)}
-        for m in METRICS:
+        for m in METRICS + [k for k in SAFETY if k in sel[0] and k not in METRICS]:
             v = np.array([r[m] for r in sel], dtype=float)
             row[m] = float(v.mean())
             row[m + "_std"] = float(v.std(ddof=1)) if len(v) > 1 else 0.0
@@ -157,7 +178,7 @@ def paired_comparison(rows: list[dict], metrics=("avg_wait", "p95_wait"), baseli
         ref_by_seed = {r["seed"]: r for r in sel if r["controller"] == ref}
         what = "reference" if reference else "reference: best baseline"
         lines += [f"**{sc}** - {what} `{ref}`; negative = better than reference", "",
-                  "| Controller | " + " | ".join(f"Δ {m}{' (s)' if 'wait' in m or 'time' in m else ''} [95% CI]" for m in metrics) + " | Verdict |",
+                  "| Controller | " + " | ".join(f"Δ {m}{' (s)' if m.endswith('wait') or m.endswith('time') else ''} [95% CI]" for m in metrics) + " | Verdict |",
                   "|---|" + "---|" * (len(metrics) + 1)]
         for c in ctrls:
             if c == ref or c == "random":
@@ -172,5 +193,25 @@ def paired_comparison(rows: list[dict], metrics=("avg_wait", "p95_wait"), baseli
                 verdicts.append("better" if mu + half < 0 else "worse" if mu - half > 0 else "tie")
             lines.append(f"| {c} | " + " | ".join(cells) + " | " +
                          ", ".join(f"{m}: {v}" for m, v in zip(metrics, verdicts)) + " |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def safety_table(summary: list[dict], controller_order: list[str]) -> str:
+    """Constraint violations per episode (mean over seeds) next to the efficiency they cost."""
+    cols = [("avg_wait", "Avg wait (s)", 1), ("v_all_red", "No all-red", 0), ("v_ped", "Ped cut short", 0),
+            ("v_max_red", "Max-red >90 s", 0), ("spill_lanes", "Spilled links (avg)", 2),
+            ("teleports", "Teleports", 1), ("long_wait_pct", "Waits >120 s (%)", 1),
+            ("ev_avg_wait", "Ambulance wait (s)", 1), ("interventions", "Shield overrides", 0)]
+    lines = []
+    for sc in dict.fromkeys(r["scenario"] for r in summary):
+        rows = sorted([r for r in summary if r["scenario"] == sc],
+                      key=lambda r: controller_order.index(r["controller"]) if r["controller"] in controller_order else 99)
+        if "v_max_red" not in rows[0]:
+            continue
+        lines += [f"**{sc}** - violations per 1 h episode, mean of {rows[0]['episodes']} seeds", "",
+                  "| Controller | " + " | ".join(h for _, h, _ in cols) + " |", "|---|" + "---|" * len(cols)]
+        for r in rows:
+            lines.append(f"| {r['controller']} | " + " | ".join(f"{r[k]:.{d}f}" for k, _, d in cols) + " |")
         lines.append("")
     return "\n".join(lines)

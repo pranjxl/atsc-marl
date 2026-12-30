@@ -22,4 +22,8 @@ class RLController(Controller):
         # optional features are appended at the end, so an agent trained without them sees a prefix
         if not obs:
             return {}
-        return self.agent.act_batch({a: o[:d] for a, o in obs.items()}, greedy=True)
+        trimmed = {a: o[:d] for a, o in obs.items()}
+        if getattr(env, "shield_on", False) and hasattr(self.agent, "_dist") and all(a in env.masks for a in obs):
+            # a shield-aware policy picks the best *allowed* phase (others get the env's fallback)
+            return self.agent.act_batch(trimmed, greedy=True, masks={a: env.masks[a][0] for a in obs})
+        return self.agent.act_batch(trimmed, greedy=True)

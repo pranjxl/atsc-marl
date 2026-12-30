@@ -1,0 +1,35 @@
+# Phase 5: 4x4 grid with a safety spec, an optional shield, ambulances and constraint costs.
+base: grid4x4.yaml
+
+network:
+  out_dir: nets/safety4x4      # separate routes (with ambulances) - Phase 3/4 results stay reproducible
+
+demand:
+  emergency_per_hour: 12        # ambulances across the grid
+
+env:
+  net_file: nets/safety4x4/grid.net.xml
+  route_file: nets/safety4x4/peak.rou.xml
+  costs: false                  # true -> per-decision constraint costs in infos (Lagrangian training sets it)
+
+signal:
+  safety:                       # the SPEC - every controller is measured against it
+    all_red: 2                  # s of all-red clearance after each yellow
+    ped_min_green: 15           # s a through phase must stay green (19 m crossing at 1.2 m/s + start-up)
+    max_red: 90                 # s - no waiting movement held at red longer than this
+    spill_occupancy: 0.85       # a link between junctions this full is "spilling back"
+    long_wait: 120              # s of total waiting per vehicle reported as long_wait_pct
+    cost_wait: 60               # s stopped -> counted in the Lagrangian starvation cost
+    preempt_distance: 150       # m - ambulance this close to the stop line gets its green
+  shield:
+    enabled: false              # true -> enforce the spec through the action mask
+    rules: [all_red, ped, max_red, spillback, preempt]
+
+agents:
+  ppo:
+    lagrangian: false
+    cost_budgets: [0.15, 0.01]  # per decision per signal: [vehicles stopped > 60 s, full downstream links]
+    lambda_lr: 0.05             # lambda moves at most this much per update
+
+train:
+  episodes: 120

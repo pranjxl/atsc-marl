@@ -38,14 +38,24 @@ def run_training_episode(env, agent, seed: int) -> tuple[dict, float, dict]:
     ep_return, logs = 0.0, {}
     while env.agents:
         cobs = {a: info[a]["critic_obs"] for a in obs} if central else None
-        actions = agent.act_batch(obs, critic_obs=cobs) if central else agent.act_batch(obs)
+        masks = {a: info[a]["action_mask"] for a in obs} if obs and "action_mask" in info[next(iter(obs))] else None
+        kw = {}
+        if central:
+            kw["critic_obs"] = cobs
+        if masks:
+            kw["masks"] = masks
+        actions = agent.act_batch(obs, **kw)
         for a, o in obs.items():
-            pending[a] = (o, cobs[a] if central else None, actions[a])
+            pending[a] = (o, cobs[a] if central else None, actions[a], masks[a] if masks else None)
         obs, rew, term, trunc, info = env.step(actions)
         for a, o2 in obs.items():
             if a in pending:
-                o, c, act = pending.pop(a)
+                o, c, act, mk = pending.pop(a)
                 extra = {"c": c, "c2": info[a]["critic_obs"]} if central else {}
+                if mk is not None:
+                    extra["mask"] = mk
+                if "cost" in info[a]:
+                    extra["cost"] = info[a]["cost"]
                 out = agent.observe(o, act, rew[a], o2, done=term[a], agent_id=a, truncated=trunc[a], **extra)
                 if out:
                     logs = out
@@ -75,6 +85,8 @@ def train(cfg: Config, algo: str, out_dir: Path, log=None) -> Path:
 
     scenarios = list(t.scenarios)
     train_cfg = apply_overrides(cfg.copy(), ["env.critic_obs=true"]) if algo == "mappo" else cfg
+    if cfg.agents.get(algo, {}).get("lagrangian", False):
+        train_cfg = apply_overrides(train_cfg.copy(), ["env.costs=true"])
     envs = {sc: SumoEnv(scenario_cfg(train_cfg, sc)) for sc in scenarios}
     probe = envs[scenarios[0]]
     a0 = probe.possible_agents[0]
@@ -94,10 +106,11 @@ def train(cfg: Config, algo: str, out_dir: Path, log=None) -> Path:
 
     rng = np.random.default_rng(int(t.seed))
     fields = ["episode", "scenario", "return", "avg_wait", "p95_wait", "max_wait", "throughput",
-              "steps", "epsilon", "wall_s"]
+              "teleports", "v_max_red", "spill_lanes", "interventions", "steps", "epsilon", "wall_s"]
     log_f = open(out_dir / "train_log.csv", "w", newline="")
     writer = csv.DictWriter(log_f, fieldnames=fields + ["loss", "q_mean", "pg_loss", "v_loss",
-                                                        "entropy", "kl", "clipfrac"], extrasaction="ignore")
+                                                        "entropy", "kl", "clipfrac", "lambda0", "lambda1", "cost0", "cost1"],
+                            extrasaction="ignore")
     writer.writeheader()
     val_f = open(out_dir / "val_log.csv", "w", newline="")
     val_w = csv.writer(val_f)
@@ -119,7 +132,8 @@ def train(cfg: Config, algo: str, out_dir: Path, log=None) -> Path:
         m, ret, logs = run_training_episode(envs[sc], agent, seed=ep)
         row = {"episode": ep, "scenario": sc, "return": round(ret, 3), "steps": agent.steps,
                "epsilon": round(getattr(agent, "epsilon", 0.0), 3), "wall_s": round(time.time() - t0, 2),
-               **{k: round(m[k], 2) for k in ("avg_wait", "p95_wait", "max_wait", "throughput")},
+               **{k: round(m[k], 2) for k in ("avg_wait", "p95_wait", "max_wait", "throughput", "teleports",
+                                              "v_max_red", "spill_lanes", "interventions") if k in m},
                **{k: round(v, 4) for k, v in logs.items()}}
         writer.writerow(row)
         log_f.flush()

@@ -109,6 +109,9 @@ def build_grid_routes(out_dir: str | Path, net_cfg: dict, demand_cfg: dict, name
       p_straight      : share going straight through the grid; the rest spread over the exits on the
                         other two sides (never back out the side they came in)
       profile         : [[begin, end, multiplier], ...]
+      emergency_per_hour : ambulances per hour over the whole grid (Phase 5), random entry -> straight exit.
+                           They obey signals (no blue-light device), so they only get through faster
+                           if the controller pre-empts for them.
     SUMO routes each flow along the fastest path at insertion.
     """
     out = Path(out_dir)
@@ -138,9 +141,18 @@ def build_grid_routes(out_dir: str | Path, net_cfg: dict, demand_cfg: dict, name
                 flows.append((float(begin), f'  <flow id={quoteattr(fid)} type="car" begin="{begin}" end="{end}" '
                                             f'probability="{prob:.5f}" from="{entry}" to="{dest}" '
                                             f'departLane="best" departSpeed="max"/>'))
+    ev = float(demand_cfg.get("emergency_per_hour", 0) or 0)
+    if ev > 0:
+        prob = ev / 3600.0 / len(entries)
+        for node, entry, side, straight_exit in entries:
+            flows.append((0.0, f'  <flow id="EV_{node}" type="ambulance" begin="0" end="3600" '
+                               f'probability="{prob:.6f}" from="{entry}" to="{straight_exit}" '
+                               f'departLane="best" departSpeed="max"/>'))
     flows.sort(key=lambda t: t[0])
     lines = ["<routes>",
-             '  <vType id="car" accel="2.6" decel="4.5" sigma="0.5" length="5" minGap="2.5" maxSpeed="13.89"/>']
+             '  <vType id="car" accel="2.6" decel="4.5" sigma="0.5" length="5" minGap="2.5" maxSpeed="13.89"/>',
+             '  <vType id="ambulance" vClass="emergency" accel="3.0" decel="5.0" sigma="0.2" length="6.5" '
+             'minGap="2.5" maxSpeed="16.7" guiShape="emergency" color="1,0,0"/>']
     lines += [f for _, f in flows] + ["</routes>"]
     rou = out / f"{name}.rou.xml"
     _write(rou, "\n".join(lines))

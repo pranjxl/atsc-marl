@@ -35,7 +35,7 @@ def main():
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--seeds", type=int, default=None, help="eval seeds (default cfg.eval.seeds)")
     ap.add_argument("overrides", nargs="*")
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args()
     cfg = load_config(args.config, args.overrides)
 
     root = Path(cfg.run_dir) / f"ablation_{args.algo}_{time.strftime('%Y%m%d_%H%M%S')}"

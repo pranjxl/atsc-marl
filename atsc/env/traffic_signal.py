@@ -4,8 +4,15 @@ Control model (same idea used in most ATSC papers):
   * The agent picks one of the intersection's GREEN phases every `delta_time` seconds.
   * Switching to a different green automatically inserts a YELLOW phase of `yellow_time` s.
   * A switch is only allowed after `min_green` s in the current green (otherwise "keep").
-  The proper safety shield (max-red, all-red, pedestrians, pre-emption) comes in Phase 5;
   yellow + min-green are here from day one because without them the simulation is unrealistic.
+
+Phase 5 adds a safety *spec* (cfg["safety"]) that is measured for every controller, and a *shield*
+(cfg["shield"]) that enforces it through an action mask:
+  all_red        clearance after every yellow                      (hard, timing)
+  ped_min_green  through phases stay green long enough to cross     (hard, timing)
+  max_red        no waiting movement is held red longer than this   (hard, forced switch)
+  spillback      never start a green that feeds a full downstream link (hard, mask)
+  preempt        an approaching ambulance gets its green           (hard, forced switch)
 """
 from __future__ import annotations
 
@@ -25,6 +32,17 @@ class TrafficSignal:
         self.protected_only = bool(cfg.get("protected_turns_only", True))
         self.obs_wait = bool(cfg.get("obs_wait", False))
         self.wait_norm = float(cfg.get("obs_wait_norm", 120.0))
+
+        spec = cfg.get("safety", {}) or {}
+        self.spec_all_red = float(spec.get("all_red", 2))
+        self.spec_ped_green = float(spec.get("ped_min_green", 15))
+        self.spec_max_red = float(spec.get("max_red", 90))
+        self.spec_spill_occ = float(spec.get("spill_occupancy", 0.85))
+        sh = cfg.get("shield", {}) or {}
+        on = bool(sh.get("enabled", False))
+        rules = set(sh.get("rules", ["all_red", "ped", "max_red", "spillback", "preempt"])) if on else set()
+        self.rules = rules
+        self.all_red_time = int(self.spec_all_red) if "all_red" in rules else 0
 
         self._build_phases()
 
@@ -57,6 +75,10 @@ class TrafficSignal:
         self.phase_edge_moves = [list(dict.fromkeys((edge(a), edge(b)) for a, b in mv))
                                  for mv in self.phase_movements]
         self.in_edges = list(dict.fromkeys(edge(ln) for ln in self.lanes))
+        # pedestrians cross alongside the through movement: phases whose key lanes are straight lanes
+        self.through_phases = {i for i, k in enumerate(self.key_lanes) if k and all(l.endswith("_1") for l in k)}
+        self.internal_out = []   # outgoing lanes that are another signal's approach (set by the env)
+        self.preempt_target = None   # phase an approaching ambulance needs (set by the env each second)
 
         self.green_idx = 0
         self.is_yellow = False
@@ -66,6 +88,10 @@ class TrafficSignal:
         self._target_green = 0
         self._yellow_started = 0
         self.green_log: list[tuple[float, int]] = [(0.0, 0)]  # (time a green phase started, phase index)
+        self.in_all_red = False
+        self._starving = [False] * self.n_actions
+        self.violations = {"all_red": 0, "ped": 0, "max_red": 0}
+        self.interventions = 0
         conn.trafficlight.setRedYellowGreenState(tls_id, self.green_states[0])
 
     # ------------------------------------------------------------------ phases
@@ -108,30 +134,110 @@ class TrafficSignal:
     def time_to_act(self, sim_time: float) -> bool:
         return sim_time >= self.next_action_time
 
-    def set_action(self, action: int, sim_time: float) -> None:
+    def set_action(self, action: int, sim_time: float, force: bool = False) -> None:
+        """force=True (ambulance pre-emption only) may cut the vehicle min-green short."""
         action = int(action)
         if action < 0 or action >= self.n_actions:
             raise ValueError(f"{self.id}: action {action} outside [0, {self.n_actions})")
-        if self.is_yellow or action == self.green_idx or self.time_since_change < self.min_green:
+        if self.is_yellow or action == self.green_idx or (self.time_since_change < self.min_green and not force):
             # keep current green (also forced while min_green has not elapsed)
             self.next_action_time = sim_time + self.delta_time
             return
+        if self.green_idx in self.through_phases and self.time_since_change < self.spec_ped_green:
+            self.violations["ped"] += 1     # pedestrians could still be on the crossing
         self.conn.trafficlight.setRedYellowGreenState(self.id, self.yellow_states[(self.green_idx, action)])
         self.is_yellow = True
         self._target_green = action
         self._yellow_started = sim_time
         self.time_since_change = 0
-        self.next_action_time = sim_time + self.yellow_time + self.delta_time
+        self.next_action_time = sim_time + self.yellow_time + self.all_red_time + self.delta_time
 
     def tick(self, sim_time: float) -> None:
-        """Call once per simulated second."""
+        """Call once per simulated second: yellow -> (all-red) -> green, and violation counting."""
         self.time_since_change += 1
-        if self.is_yellow and sim_time - self._yellow_started >= self.yellow_time:
-            self.green_idx = self._target_green
-            self.conn.trafficlight.setRedYellowGreenState(self.id, self.green_states[self.green_idx])
-            self.green_log.append((sim_time, self.green_idx))
-            self.is_yellow = False
-            self.time_since_change = 0
+        if self.is_yellow:
+            since = sim_time - self._yellow_started
+            if self.all_red_time and not self.in_all_red and since >= self.yellow_time:
+                self.conn.trafficlight.setRedYellowGreenState(self.id, "r" * len(self.green_states[0]))
+                self.in_all_red = True
+            elif since >= self.yellow_time + self.all_red_time:
+                if self.all_red_time < self.spec_all_red:
+                    self.violations["all_red"] += 1   # conflicting stream released with no clearance
+                self.green_idx = self._target_green
+                self.conn.trafficlight.setRedYellowGreenState(self.id, self.green_states[self.green_idx])
+                self.green_log.append((sim_time, self.green_idx))
+                self.is_yellow = self.in_all_red = False
+                self.time_since_change = 0
+                self._starving[self.green_idx] = False
+        self._count_max_red()
+
+    # ------------------------------------------------------------ safety
+    def head_wait(self, lanes) -> float:
+        """Longest *continuous* stop among vehicles on `lanes` (resets whenever a car moves), i.e. how
+        long the movement has been held at red with someone waiting."""
+        v, best = self.conn.vehicle, 0.0
+        for ln in lanes:
+            if self.conn.lane.getLastStepHaltingNumber(ln):
+                for x in self.conn.lane.getLastStepVehicleIDs(ln):
+                    best = max(best, v.getWaitingTime(x))
+        return best
+
+    def _count_max_red(self) -> None:
+        for i in range(self.n_actions):
+            if i == self.green_idx and not self.is_yellow:
+                continue
+            if not self._starving[i] and self.head_wait(self.key_lanes[i]) > self.spec_max_red:
+                self._starving[i] = True
+                self.violations["max_red"] += 1
+
+    def out_occupancy(self, lane: str) -> float:
+        return self.conn.lane.getLastStepVehicleNumber(lane) * VEH_SPACE / max(self.conn.lane.getLength(lane), 1.0)
+
+    def phase_blocked(self, i: int) -> bool:
+        """Green for phase i would feed a downstream link that is already (almost) full."""
+        internal = set(self.internal_out)
+        return any(b in internal and self.out_occupancy(b) >= self.spec_spill_occ for _, b in self.phase_movements[i])
+
+    def action_mask(self) -> tuple[np.ndarray, bool]:
+        """Allowed green phases at this decision, and whether the choice is forced by pre-emption.
+
+        Order of precedence: holds (min-green, pedestrians) > ambulance pre-emption > max-red > spillback.
+        The mask is never empty: holding the current phase is always possible.
+        """
+        n, cur = self.n_actions, self.green_idx
+        only = lambda j: np.eye(n, dtype=bool)[j]  # noqa: E731
+        ped_hold = "ped" in self.rules and cur in self.through_phases and self.time_since_change < self.spec_ped_green
+        if "preempt" in self.rules and self.preempt_target is not None:
+            if self.preempt_target == cur or ped_hold:
+                return only(cur), False
+            return only(self.preempt_target), True
+        if self.time_since_change < self.min_green or ped_hold:
+            return only(cur), False
+        if "max_red" in self.rules:
+            # act early enough to get there in the worst case: one more decision interval, a hold of
+            # the current phase (min-green or pedestrian), then yellow + all-red
+            hold = max(self.min_green, self.spec_ped_green if "ped" in self.rules else 0)
+            margin = self.delta_time + hold + self.yellow_time + self.all_red_time + 2
+            waits = [(self.head_wait(self.key_lanes[i]), i) for i in range(n) if i != cur]
+            starving = [(w, i) for w, i in waits if w >= self.spec_max_red - margin
+                        and not ("spillback" in self.rules and self.phase_blocked(i))]
+            if starving:
+                return only(max(starving)[1]), False
+        mask = np.ones(n, dtype=bool)
+        if "spillback" in self.rules:
+            for i in range(n):
+                if i != cur and self.phase_blocked(i):
+                    mask[i] = False
+        return mask, False
+
+    def costs(self, long_wait: float) -> np.ndarray:
+        """Per-decision constraint costs for Lagrangian RL: [vehicles stopped > long_wait on my approaches,
+        my downstream links that are full]."""
+        v = self.conn.vehicle
+        starve = sum(1 for ln in self.lanes if self.conn.lane.getLastStepHaltingNumber(ln)
+                     for x in self.conn.lane.getLastStepVehicleIDs(ln) if v.getWaitingTime(x) > long_wait)
+        spill = sum(1 for b in self.internal_out if self.out_occupancy(b) >= self.spec_spill_occ)
+        return np.array([starve, spill], dtype=np.float32)
 
     # ------------------------------------------------------------- observation
     def lane_queue(self) -> np.ndarray:
