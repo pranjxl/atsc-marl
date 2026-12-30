@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from atsc.agents.common import set_seed
-from atsc.config import Config, save_config
+from atsc.config import Config, apply_overrides, save_config
 from atsc.controllers.rl import RLController
 from atsc.env.sumo_env import SumoEnv
 from atsc.evaluation import run_episode, scenario_cfg
@@ -25,25 +25,28 @@ def make_agent(algo: str, obs_dim: int, n_actions: int, hp: dict, seed: int):
     if algo == "dqn":
         from atsc.agents.dqn import DQNAgent
         return DQNAgent(obs_dim, n_actions, hp, seed)
-    if algo == "ppo":
+    if algo in ("ppo", "mappo"):
         from atsc.agents.ppo import PPOAgent
         return PPOAgent(obs_dim, n_actions, hp, seed)
     raise ValueError(algo)
 
 
 def run_training_episode(env, agent, seed: int) -> tuple[dict, float, dict]:
-    obs, _ = env.reset(seed=seed)
-    pending = {}  # agent_id -> (obs, action) waiting for its outcome
+    obs, info = env.reset(seed=seed)
+    central = getattr(agent, "critic_dim", None) not in (None, getattr(agent, "obs_dim", None))
+    pending = {}  # agent_id -> (obs, critic_obs, action) waiting for its outcome
     ep_return, logs = 0.0, {}
     while env.agents:
-        actions = agent.act_batch(obs)
+        cobs = {a: info[a]["critic_obs"] for a in obs} if central else None
+        actions = agent.act_batch(obs, critic_obs=cobs) if central else agent.act_batch(obs)
         for a, o in obs.items():
-            pending[a] = (o, actions[a])
+            pending[a] = (o, cobs[a] if central else None, actions[a])
         obs, rew, term, trunc, info = env.step(actions)
         for a, o2 in obs.items():
             if a in pending:
-                o, act = pending.pop(a)
-                out = agent.observe(o, act, rew[a], o2, done=term[a], agent_id=a, truncated=trunc[a])
+                o, c, act = pending.pop(a)
+                extra = {"c": c, "c2": info[a]["critic_obs"]} if central else {}
+                out = agent.observe(o, act, rew[a], o2, done=term[a], agent_id=a, truncated=trunc[a], **extra)
                 if out:
                     logs = out
                 ep_return += rew[a]
@@ -71,14 +74,17 @@ def train(cfg: Config, algo: str, out_dir: Path, log=None) -> Path:
     save_config(cfg, out_dir / "config.yaml")
 
     scenarios = list(t.scenarios)
-    envs = {sc: SumoEnv(scenario_cfg(cfg, sc)) for sc in scenarios}
+    train_cfg = apply_overrides(cfg.copy(), ["env.critic_obs=true"]) if algo == "mappo" else cfg
+    envs = {sc: SumoEnv(scenario_cfg(train_cfg, sc)) for sc in scenarios}
     probe = envs[scenarios[0]]
     a0 = probe.possible_agents[0]
     hp = dict(cfg.agents[algo])
+    if algo == "mappo":
+        hp["critic_dim"] = probe.critic_dim
     # Agents count transitions, and one decision of N signals = N transitions. Scale the schedules
     # that are meant per *decision* so they mean the same thing on 1 or 16 intersections.
     n = len(probe.possible_agents)
-    if algo == "ppo":
+    if algo in ("ppo", "mappo"):
         hp["total_steps"] = int(t.episodes) * 720 * n  # ~720 decisions per 1 h episode, for lr annealing
     else:
         for k in ("eps_decay_steps", "learning_starts", "train_freq"):

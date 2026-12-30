@@ -65,6 +65,7 @@ class TrafficSignal:
         self.last_wait = 0.0
         self._target_green = 0
         self._yellow_started = 0
+        self.green_log: list[tuple[float, int]] = [(0.0, 0)]  # (time a green phase started, phase index)
         conn.trafficlight.setRedYellowGreenState(tls_id, self.green_states[0])
 
     # ------------------------------------------------------------------ phases
@@ -128,6 +129,7 @@ class TrafficSignal:
         if self.is_yellow and sim_time - self._yellow_started >= self.yellow_time:
             self.green_idx = self._target_green
             self.conn.trafficlight.setRedYellowGreenState(self.id, self.green_states[self.green_idx])
+            self.green_log.append((sim_time, self.green_idx))
             self.is_yellow = False
             self.time_since_change = 0
 

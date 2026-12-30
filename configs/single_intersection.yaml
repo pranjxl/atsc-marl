@@ -44,7 +44,8 @@ signal:
   reward: diff_waiting_time   # diff_waiting_time | queue | pressure
   obs_wait: false        # add per-lane head-of-queue waiting time to the observation
   obs_wait_norm: 120     # s, waiting time that maps to 1.0
-  protected_turns_only: true  # drop permissive 'g' movements -> conflict-free phases (no box deadlock)
+  protected_turns_only: true
+  neighbor_reward_weight: 0.0   # Phase 4: reward = own + w * mean(neighbours' reward)  # drop permissive 'g' movements -> conflict-free phases (no box deadlock)
 
 # Phase 1 baselines -----------------------------------------------------------
 # Green phase order (from netconvert): 0 N-S through, 1 N-S protected left,
@@ -95,6 +96,17 @@ agents:
     dueling: true
     double: true
   ppo:
+    lr: 0.0003
+    gamma: 0.99
+    gae_lambda: 0.95
+    clip: 0.2
+    epochs: 10
+    minibatch: 256
+    rollout_steps: 2048
+    ent_coef: 0.01
+    vf_coef: 0.5
+    hidden: [128, 128]
+  mappo:                         # PPO with a critic that also sees the 4 neighbouring junctions
     lr: 0.0003
     gamma: 0.99
     gae_lambda: 0.95

@@ -36,3 +36,6 @@ agents:
   ppo:
     rollout_steps: 8192   # transitions from all signals per update
     minibatch: 512
+  mappo:
+    rollout_steps: 8192
+    minibatch: 512

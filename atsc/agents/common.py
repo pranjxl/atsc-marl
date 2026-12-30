@@ -59,7 +59,7 @@ def load_agent(path):
     if ck["algo"] == "dqn":
         from atsc.agents.dqn import DQNAgent
         agent = DQNAgent(ck["obs_dim"], ck["n_actions"], ck["hparams"])
-    elif ck["algo"] == "ppo":
+    elif ck["algo"] in ("ppo", "mappo"):
         from atsc.agents.ppo import PPOAgent
         agent = PPOAgent(ck["obs_dim"], ck["n_actions"], ck["hparams"])
     else:

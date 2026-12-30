@@ -3,6 +3,7 @@
     python scripts/train.py --algo dqn
     python scripts/train.py --algo ppo train.episodes=200
     python scripts/train.py --algo ppo signal.reward=queue           # reward ablation
+    python scripts/train.py --config configs/grid4x4.yaml --algo mappo signal.neighbor_reward_weight=0.5
     python scripts/train.py --algo dqn train.tensorboard=true        # then: tensorboard --logdir runs
 
 Writes runs/<algo>_<reward>_<time>/: best.pt (best validation score), last.pt, train_log.csv,
@@ -23,7 +24,7 @@ from atsc.training import train  # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/single_intersection.yaml")
-    ap.add_argument("--algo", choices=["dqn", "ppo"], required=True)
+    ap.add_argument("--algo", choices=["dqn", "ppo", "mappo"], required=True)
     ap.add_argument("--name", default=None, help="run folder name (default: algo_reward_time)")
     ap.add_argument("overrides", nargs="*")
     args = ap.parse_args()

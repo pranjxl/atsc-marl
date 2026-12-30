@@ -9,8 +9,8 @@ PyTorch implementations of DQN, PPO, MAPPO and Lagrangian PPO (no Stable-Baselin
 | 1 | Baselines (fixed-time, Webster, actuated, max-pressure) + evaluation harness | ✅ |
 | 2 | Single-agent DQN + PPO from scratch, reward ablation, paired evaluation | ✅ |
 | 3 | 2×2 and 4×4 grids, independent learners sharing one network (IPPO / IDQN) | ✅ |
-| 4 | MAPPO (centralised critic), neighbour communication | ⏳ |
-| 5 | Safety shield + Lagrangian PPO + emergency pre-emption | |
+| 4 | MAPPO (neighbour critic) + cooperative reward, factorial study, green-wave analysis | ✅ |
+| 5 | Safety shield + Lagrangian PPO + emergency pre-emption | ⏳ |
 | 6 | Real OSM network, robustness tests | |
 | 7 | Dashboard, report | |
 
@@ -33,7 +33,7 @@ python scripts/run_controller.py --controller actuated env.gui=true   # watch an
 python scripts/run_controller.py --controller webster --scenario rush
 python scripts/evaluate.py                                        # full baseline table (150 episodes)
 python scripts/evaluate.py eval.workers=8                         # use more cores
-python -m pytest -q                                               # 29 tests
+python -m pytest -q                                               # 34 tests
 ```
 
 Controllers: `random`, `fixed_time`, `webster`, `actuated`, `max_pressure`, and the ablation variants
@@ -69,6 +69,15 @@ python scripts/evaluate.py --config configs/grid4x4.yaml --controllers actuated 
 
 `configs/grid*.yaml` start with `base: single_intersection.yaml` and override only what differs.
 
+## Coordination (Phase 4)
+
+```powershell
+python scripts/train.py --config configs/grid4x4.yaml --algo mappo                                   # neighbour critic
+python scripts/train.py --config configs/grid4x4.yaml --algo ppo signal.neighbor_reward_weight=0.5   # co-op reward
+python scripts/evaluate.py --config configs/grid4x4.yaml --reference ippo --controllers ippo=checkpoints/phase3/g4_ppo.pt mappo=checkpoints/phase4/g4_mappo.pt
+python scripts/analyze_coordination.py --config configs/grid4x4.yaml --scenario peak --controllers max_pressure ippo=checkpoints/phase3/g4_ppo.pt mappo=checkpoints/phase4/g4_mappo.pt
+```
+
 ## Layout
 
 ```
@@ -80,15 +89,16 @@ atsc/
   agents/dqn.py          Double + dueling DQN, replay buffer, target network
   agents/ppo.py          PPO-clip, GAE, truncation bootstrapping, reward scaling, multi-agent streams
   agents/common.py       MLP, running stats, save/load
-  training.py            training loop (multi-agent API, ready for parameter sharing)
+  training.py            training loop (multi-agent API, parameter sharing, MAPPO critic inputs)
   networks/grid.py       N×M grid generator + boundary-to-boundary demand
   networks/build.py      generates the intersection (netconvert) and Bernoulli-arrival demand
   env/traffic_signal.py  one signal = one agent: phases, yellow insertion, min-green, obs, reward
   env/sumo_env.py        multi-agent env with a PettingZoo-parallel-style API
   utils/sumo_utils.py    finds SUMO binaries on Windows/Linux
 configs/single_intersection.yaml
-scripts/build_network.py, run_controller.py, evaluate.py, train.py, reward_ablation.py, plot_training.py
-tests/test_env.py, test_baselines.py, test_agents.py
+scripts/build_network.py, run_controller.py, evaluate.py, train.py, reward_ablation.py, plot_training.py,
+        analyze_coordination.py
+tests/test_env.py, test_baselines.py, test_agents.py, test_grid.py, test_mappo.py
 docs/  learning curves and the Phase 2 results table
 ```
 
@@ -286,3 +296,63 @@ comparisons: `docs/phase3_grid2x2_results.md`, `docs/phase3_grid4x4_results.md`.
    PPO's −9.6 s in rush is not a real win. Phase 5's spillback constraint (don't send traffic into a full
    downstream link) and max-red constraint target exactly this. From Phase 5 on, teleports will count as a
    constraint violation.
+
+## Phase 4 results: does coordination help?
+
+**Two ways to make signals cooperate**, tested as a 2×2 design on the 4×4 grid (150 episodes each, same
+settings, same network size):
+
+- **Neighbour critic (MAPPO).** The critic sees the junction plus its 4 neighbours (154 inputs) during
+  training. The actor, the part that runs on the street, still sees only its own junction (30 inputs).
+  The critic only shapes the advantages that train the actor.
+- **Cooperative reward.** reward = own + 0.5 × mean(neighbours' reward), measured over the agent's own
+  decision interval. Now letting traffic through to a junction that can absorb it, rather than flooding it, pays.
+
+| | Local reward | Co-op reward |
+|---|---|---|
+| **Local critic** | IPPO (Phase 3) | IPPO + co-op |
+| **Neighbour critic** | MAPPO | MAPPO + co-op |
+
+**Average wait (s), 4×4 grid, 10 held-out seeds.** Teleports per episode in brackets (actuated: 0 everywhere).
+
+| | Off-peak | Peak | Rush |
+|---|---|---|---|
+| actuated | **28.2** | 56.7 | 90.7 (0) |
+| max_pressure | 30.0 | 51.2 (5) | 94.5 (17) |
+| IPPO | 32.7 | 44.8 (11) | 81.1 (48) |
+| IPPO + co-op | 29.3 | **43.2** (10) | 75.9 (38) |
+| MAPPO | 34.0 | 43.9 (7) | 78.5 (36) |
+| MAPPO + co-op | 30.8 | 44.2 (5) | 85.2 (27) |
+
+**Paired against IPPO** (95% CI, same seeds), full tables in `docs/phase4_vs_ippo.md`:
+
+| | Peak Δ avg | Peak Δ P95 | Peak Δ teleports | Rush Δ teleports | Off-peak Δ avg |
+|---|---|---|---|---|---|
+| IPPO + co-op | **−1.6** [−2.1, −1.1] | **−7.2** | −0.8 (tie) | **−9.6** (−20%) | **−3.4** |
+| MAPPO | **−0.9** [−1.4, −0.4] | **−11.4** | **−4.5** (−41%) | **−12.6** (−26%) | +1.3 (worse) |
+| MAPPO + co-op | −0.6 (tie) | **−13.7** | **−6.3** (−57%) | **−20.7** (−43%) | **−2.0** |
+
+Against the best baseline, every coordinated variant beats max-pressure at peak by 7–8 s (IPPO + co-op:
+**−7.9 s, −15%**, P95 −17 s). Rush still has teleports for every RL agent, so no rush result counts as a win.
+
+![Phase 4 learning curves](docs/curves_phase4.png)
+
+### What Phase 4 shows
+
+1. **The two mechanisms fix different things.** The co-op reward lowers **average** wait (best variant in
+   all three scenarios, and it fixes IPPO's off-peak deficit). The neighbour critic lowers **unfairness and
+   gridlock**: at peak, P95 wait −11 s and 41% fewer teleports vs IPPO, with the average almost unchanged.
+   Together they give the biggest teleport cut in rush (−43%) but not the best average.
+2. **The co-op reward also tames non-stationarity.** Validation score in rush over training (std from episode 30):
+   IPPO 11.8 s → IPPO + co-op 4.0 s, MAPPO + co-op 5.4 s; MAPPO alone 10.2 s. Agents that are paid for
+   their neighbours' outcome stop fighting each other. A better critic alone doesn't fix that.
+3. **No green waves.** Share of downstream through-greens starting one travel time (18 ± 6 s) after the
+   upstream one, compared with the same signals after randomly shifting their timelines
+   (`docs/phase4_green_wave.txt`, peak, 3 seeds): actuated 1.03×, max-pressure 1.16×, IPPO 1.19×, MAPPO 1.15×,
+   MAPPO + co-op 1.08×. The small lift above 1 comes from reacting to arriving platoons, and MAPPO doesn't add
+   to it. The reason is structural: the critic sees the neighbours, but the actor that runs at test time
+   doesn't, so it can't time its green to a platoon released upstream. Real green waves would need the
+   neighbours' state in the **actor**, i.e. communication (CoLight-style graph attention). That's left as an
+   extension; Phase 5's constraints come first.
+4. **Caveat: one training seed per cell.** Differences around 1 s between RL variants may be training luck;
+   the scenario-level gaps (7–8 s vs max-pressure, −40% teleports) are far larger than that.

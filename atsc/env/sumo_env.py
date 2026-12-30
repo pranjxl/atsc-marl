@@ -38,6 +38,10 @@ class SumoEnv:
         self.use_libsumo = bool(e.get("use_libsumo", False)) and not self.gui
         self.episode_seconds = int(e["episode_seconds"])
         self.signal_cfg = cfg["signal"]
+        # Phase 4 options
+        self.critic_obs = bool(e.get("critic_obs", False))
+        self.track_stops = bool(e.get("track_stops", False))  # count stops per vehicle (analysis only)
+        self.nbr_weight = float(cfg["signal"].get("neighbor_reward_weight", 0.0))
         self.label = f"sim{next(_label_counter)}"
         self.conn = None
         self.signals: dict[str, TrafficSignal] = {}
@@ -94,6 +98,71 @@ class SumoEnv:
             tid: TrafficSignal(self.conn, tid, self.signal_cfg)
             for tid in self.conn.trafficlight.getIDList()
         }
+        self._find_neighbours()
+
+    # -------------------------------------------------------------- topology
+    SLOTS = ("N", "E", "S", "W")
+
+    def _find_neighbours(self) -> None:
+        """neighbours[a] = {"N": id|None, "E": ..., "S": ..., "W": ...}: signalised junctions that feed
+        an incoming edge of `a`, placed in the slot matching their compass direction."""
+        c = self.conn
+        self.neighbours = {}
+        for a, sig in self.signals.items():
+            ax, ay = c.junction.getPosition(a)
+            slots = dict.fromkeys(self.SLOTS)
+            for e in sig.in_edges:
+                u = c.edge.getFromJunction(e)
+                if u in self.signals and u != a:
+                    ux, uy = c.junction.getPosition(u)
+                    dx, dy = ux - ax, uy - ay
+                    key = ("E" if dx > 0 else "W") if abs(dx) > abs(dy) else ("N" if dy > 0 else "S")
+                    slots[key] = u
+            self.neighbours[a] = slots
+        self._nbr_last = {(a, j): 0.0 for a, sl in self.neighbours.items() for j in sl.values() if j}
+
+    @property
+    def critic_dim(self) -> int:
+        d = next(iter(self.obs_dims.values())) if hasattr(self, "obs_dims") else \
+            next(iter(self.signals.values())).obs_dim
+        return d * (1 + len(self.SLOTS)) + len(self.SLOTS)
+
+    def critic_observation(self, a: str, cache: dict) -> np.ndarray:
+        """MAPPO critic input: own obs + each neighbour's obs (zeros if none) + a presence mask.
+        Used only in training: the actor still sees only its own junction."""
+        own = cache[a]
+        parts, mask = [own], []
+        for k in self.SLOTS:
+            j = self.neighbours[a][k]
+            parts.append(cache[j] if j else np.zeros_like(own))
+            mask.append(1.0 if j else 0.0)
+        return np.concatenate(parts + [np.array(mask, dtype=np.float32)])
+
+    def _neighbour_term(self, a: str) -> float:
+        """Neighbours' reward over a's own decision interval (same units as a's reward)."""
+        js = [j for j in self.neighbours[a].values() if j]
+        if not js:
+            return 0.0
+        fn = self.signal_cfg.get("reward", "diff_waiting_time")
+        vals = []
+        for j in js:
+            if fn == "diff_waiting_time":
+                w = self.signals[j].total_waiting() / 100.0
+                vals.append(self._nbr_last[(a, j)] - w)
+                self._nbr_last[(a, j)] = w
+            elif fn == "queue":
+                vals.append(-self.signals[j].total_queue())
+            else:
+                vals.append(self.signals[j].pressure())
+        return float(np.mean(vals))
+
+    def _infos(self, acting, extra=None) -> dict:
+        infos = {a: dict(extra or {}) for a in acting}
+        if self.critic_obs:
+            cache = {a: s.observe() for a, s in self.signals.items()}
+            for a in acting:
+                infos[a]["critic_obs"] = self.critic_observation(a, cache)
+        return infos
 
     def _close_sim(self) -> None:
         if self.conn is not None:
@@ -117,7 +186,7 @@ class SumoEnv:
         self.agents = list(self.possible_agents)
         self._reset_metrics()
         obs = {a: s.observe() for a, s in self.signals.items()}
-        return obs, {a: {} for a in self.agents}
+        return obs, self._infos(self.agents)
 
     def step(self, actions: dict[str, int]):
         t = self.sim_time
@@ -140,9 +209,12 @@ class SumoEnv:
         acting = [a for a, s in self.signals.items() if s.time_to_act(t) or done]
         obs = {a: self.signals[a].observe() for a in acting}
         rewards = {a: self.signals[a].reward() for a in acting}
+        if self.nbr_weight:
+            # cooperative reward: own + w * mean(neighbours) - helping the next junction now pays
+            rewards = {a: r + self.nbr_weight * self._neighbour_term(a) for a, r in rewards.items()}
         terms = {a: False for a in acting}
         truncs = {a: done for a in acting}
-        infos = {a: {"sim_time": t} for a in acting}
+        infos = self._infos(acting, {"sim_time": t})
         if done:
             for a in acting:
                 infos[a]["episode"] = self.episode_metrics()
@@ -162,6 +234,9 @@ class SumoEnv:
         self._queue_hist: list[float] = []
         self._arrived = 0
         self._teleports = 0
+        self._halted: dict[str, bool] = {}
+        self._stops: dict[str, int] = {}
+        self._done_stops: list[int] = []
 
     def _update_metrics(self) -> None:
         c, t = self.conn, self.sim_time
@@ -171,12 +246,20 @@ class SumoEnv:
             if v in self._depart:
                 self._done_travel.append(t - self._depart.pop(v))
                 self._done_wait.append(self._wait.pop(v, 0.0))
+                if self.track_stops:
+                    self._done_stops.append(self._stops.pop(v, 0))
+                    self._halted.pop(v, None)
             self._arrived += 1
         self._teleports += c.simulation.getStartingTeleportNumber()
 
         for v in c.vehicle.getIDList():
             # waiting-time-memory = episode length, so this is the vehicle's total waiting so far
             self._wait[v] = c.vehicle.getAccumulatedWaitingTime(v)
+            if self.track_stops:
+                h = c.vehicle.getSpeed(v) < 0.1
+                if h and not self._halted.get(v, False):
+                    self._stops[v] = self._stops.get(v, 0) + 1
+                self._halted[v] = h
         self._queue_hist.append(sum(s.total_queue() for s in self.signals.values()))
 
     def episode_metrics(self) -> dict:
@@ -199,6 +282,8 @@ class SumoEnv:
             "teleports": self._teleports,
             "in_network": len(self._depart),
             "backlog": len(self.conn.simulation.getPendingVehicles()),
+            **({"stops_per_veh": float(np.mean(self._done_stops)) if self._done_stops else 0.0}
+               if self.track_stops else {}),
         }
 
     def queue_timeseries(self) -> list[float]:

@@ -1,0 +1,9 @@
+peak: link travel time ~18 s, window +-6 s, 3 seeds
+
+controller       wave_share  shuffled   lift  stops/veh  avg_wait
+fixed_time             0.00      0.13   0.00       2.61     101.8
+actuated               0.22      0.21   1.03       2.62      56.1
+max_pressure           0.40      0.34   1.16       3.43      50.1
+ippo                   0.39      0.33   1.19       2.78      44.5
+mappo                  0.35      0.30   1.15       2.78      43.0
+mappo_coop             0.34      0.32   1.08       2.90      43.3

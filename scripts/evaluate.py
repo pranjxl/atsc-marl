@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--controllers", nargs="*")
     ap.add_argument("--scenarios", nargs="*")
     ap.add_argument("--seeds", type=int)
+    ap.add_argument("--reference", default=None, help="label to compare against (default: best baseline)")
     ap.add_argument("overrides", nargs="*")
     args = ap.parse_args()
     # `--controllers a b key.sub=v` would swallow the override: move config-looking tokens back
@@ -65,7 +66,7 @@ def main():
     write_csv(out / "summary.csv", summary)
     labels = [label_of(c) for c in controllers]
     table = markdown_table(summary, labels)
-    paired = paired_comparison(rows)
+    paired = paired_comparison(rows, reference=args.reference)
     (out / "results.md").write_text(table + "\n\n## Paired comparison (same seeds)\n\n" + paired,
                                     encoding="utf-8")
 

@@ -136,7 +136,8 @@ def _t95(df: int) -> float:
     return _T95[max(keys)] if keys else _T95[1]
 
 
-def paired_comparison(rows: list[dict], metrics=("avg_wait", "p95_wait"), baselines=None) -> str:
+def paired_comparison(rows: list[dict], metrics=("avg_wait", "p95_wait"), baselines=None,
+                      reference: str | None = None) -> str:
     """Compare every controller to the best baseline of each scenario on the *same* seeds.
 
     Same seed = same arrivals, so the per-seed difference removes most of the traffic noise.
@@ -149,13 +150,14 @@ def paired_comparison(rows: list[dict], metrics=("avg_wait", "p95_wait"), baseli
         sel = [r for r in rows if r["scenario"] == sc]
         ctrls = list(dict.fromkeys(r["controller"] for r in sel))
         base = [c for c in ctrls if c in baselines]
-        if not base:
+        if reference is None and not base:
             continue
         mean_of = lambda c: np.mean([r["avg_wait"] for r in sel if r["controller"] == c])  # noqa: E731
-        ref = min(base, key=mean_of)
+        ref = reference if reference in ctrls else min(base, key=mean_of)
         ref_by_seed = {r["seed"]: r for r in sel if r["controller"] == ref}
-        lines += [f"**{sc}** - reference: best baseline `{ref}`; negative = better than reference", "",
-                  "| Controller | " + " | ".join(f"Δ {m} (s) [95% CI]" for m in metrics) + " | Verdict |",
+        what = "reference" if reference else "reference: best baseline"
+        lines += [f"**{sc}** - {what} `{ref}`; negative = better than reference", "",
+                  "| Controller | " + " | ".join(f"Δ {m}{' (s)' if 'wait' in m or 'time' in m else ''} [95% CI]" for m in metrics) + " | Verdict |",
                   "|---|" + "---|" * (len(metrics) + 1)]
         for c in ctrls:
             if c == ref or c == "random":

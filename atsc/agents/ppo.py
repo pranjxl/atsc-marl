@@ -25,18 +25,30 @@ DEFAULTS = dict(
     lr=3e-4, gamma=0.99, gae_lambda=0.95, clip=0.2, epochs=10, minibatch=256,
     rollout_steps=2048, ent_coef=0.01, vf_coef=0.5, grad_clip=0.5,
     hidden=[128, 128], scale_rewards=True, lr_anneal=True, total_steps=150_000,
+    critic_dim=None,   # None -> critic sees the actor's obs (PPO / IPPO); int -> separate input (MAPPO)
 )
 
 
 class PPOAgent:
+    """PPO / IPPO, and MAPPO when hparams["critic_dim"] is set.
+
+    MAPPO = centralised training, decentralised execution: the actor (used at test time) sees only
+    its own junction; the critic (used only to compute advantages in training) also sees the
+    neighbours. A better value estimate means lower-variance advantages in a world where the
+    neighbours keep changing - the non-stationarity seen in Phase 3.
+    """
+
     algo = "ppo"
 
     def __init__(self, obs_dim: int, n_actions: int, hparams: dict | None = None, seed: int = 0):
         self.hp = {**DEFAULTS, **(hparams or {})}
         h = self.hp
         self.obs_dim, self.n_actions = obs_dim, n_actions
+        self.critic_dim = int(h["critic_dim"] or obs_dim)
+        if h["critic_dim"]:
+            self.algo = "mappo"
         self.actor = mlp(obs_dim, n_actions, h["hidden"], act=nn.Tanh, out_gain=0.01)
-        self.critic = mlp(obs_dim, 1, h["hidden"], act=nn.Tanh, out_gain=1.0)
+        self.critic = mlp(self.critic_dim, 1, h["hidden"], act=nn.Tanh, out_gain=1.0)
         self.opt = torch.optim.Adam(list(self.actor.parameters()) + list(self.critic.parameters()),
                                     lr=h["lr"], eps=1e-5)
         self.rng = np.random.default_rng(seed)
@@ -62,7 +74,7 @@ class PPOAgent:
             self._last[agent_id] = (float(dist.log_prob(a).item()), float(self.critic(o).item()))
             return int(a.item())
 
-    def act_batch(self, obs: dict, greedy: bool = False) -> dict:
+    def act_batch(self, obs: dict, greedy: bool = False, critic_obs: dict | None = None) -> dict:
         """One forward pass for every agent that must act (parameter sharing)."""
         ids = list(obs)
         with torch.no_grad():
@@ -72,13 +84,18 @@ class PPOAgent:
                 return {a: int(x) for a, x in zip(ids, dist.probs.argmax(1).tolist())}
             acts = dist.sample()
             logp = dist.log_prob(acts).tolist()
-            vals = self.critic(o).squeeze(1).tolist()
+            c = o if critic_obs is None else torch.as_tensor(np.stack([critic_obs[a] for a in ids]))
+            vals = self.critic(c).squeeze(1).tolist()
         for a, lp, v in zip(ids, logp, vals):
             self._last[a] = (lp, v)
         return {a: int(x) for a, x in zip(ids, acts.tolist())}
 
     # ---------------------------------------------------------------- learning
-    def observe(self, o, a, r, o2, done: bool = False, agent_id="C", truncated: bool = False) -> dict:
+    def observe(self, o, a, r, o2, done: bool = False, agent_id="C", truncated: bool = False,
+                c=None, c2=None) -> dict:
+        """c / c2: critic inputs for o / o2 (MAPPO). Default: the observations themselves."""
+        c = o if c is None else c
+        c2 = o2 if c2 is None else c2
         h = self.hp
         if h["scale_rewards"]:
             g = self._disc_ret.get(agent_id, 0.0) * h["gamma"] + r
@@ -88,9 +105,9 @@ class PPOAgent:
         logp, v = self._last.pop(agent_id)
         if truncated:  # time limit: bootstrap from the final state's value
             with torch.no_grad():
-                r += h["gamma"] * float(self.critic(torch.as_tensor(o2).unsqueeze(0)).item())
+                r += h["gamma"] * float(self.critic(torch.as_tensor(c2).unsqueeze(0)).item())
         self.streams.setdefault(agent_id, []).append(
-            (o, a, logp, v, r, float(done or truncated), o2))
+            (o, a, logp, v, r, float(done or truncated), c, c2))
         self.n_buffered += 1
         self.steps += 1
         if self.n_buffered >= h["rollout_steps"]:
@@ -102,13 +119,13 @@ class PPOAgent:
 
     def _build_batch(self):
         h = self.hp
-        O, A, LP, ADV, RET = [], [], [], [], []
+        O, A, LP, ADV, RET, CO = [], [], [], [], [], []
         for stream in self.streams.values():
             if not stream:
                 continue
-            o, a, lp, v, r, d, o2 = map(np.array, zip(*stream))
+            o, a, lp, v, r, d, c, c2 = map(np.array, zip(*stream))
             with torch.no_grad():
-                v_last = float(self.critic(torch.as_tensor(o2[-1:], dtype=torch.float32)).item())
+                v_last = float(self.critic(torch.as_tensor(c2[-1:], dtype=torch.float32)).item())
             adv = np.zeros(len(r), np.float32)
             gae, next_v = 0.0, v_last
             for t in reversed(range(len(r))):
@@ -117,14 +134,14 @@ class PPOAgent:
                 gae = delta + h["gamma"] * h["gae_lambda"] * nonterm * gae
                 adv[t] = gae
                 next_v = v[t]
-            O.append(o); A.append(a); LP.append(lp); ADV.append(adv); RET.append(adv + v)
+            O.append(o); A.append(a); LP.append(lp); ADV.append(adv); RET.append(adv + v); CO.append(c)
         cat = lambda xs, dt: torch.as_tensor(np.concatenate(xs), dtype=dt)  # noqa: E731
         return (cat(O, torch.float32), cat(A, torch.int64), cat(LP, torch.float32),
-                cat(ADV, torch.float32), cat(RET, torch.float32))
+                cat(ADV, torch.float32), cat(RET, torch.float32), cat(CO, torch.float32))
 
     def update(self) -> dict:
         h = self.hp
-        obs, act, old_logp, adv, ret = self._build_batch()
+        obs, act, old_logp, adv, ret, cobs = self._build_batch()
         self.streams = {k: [] for k in self.streams}
         self.n_buffered = 0
         if h["lr_anneal"]:
@@ -143,7 +160,7 @@ class PPOAgent:
                 logp = dist.log_prob(act[idx])
                 ratio = torch.exp(logp - old_logp[idx])
                 pg = -torch.min(ratio * b_adv, torch.clamp(ratio, 1 - h["clip"], 1 + h["clip"]) * b_adv).mean()
-                v_loss = ((self.critic(obs[idx]).squeeze(1) - ret[idx]) ** 2).mean()
+                v_loss = ((self.critic(cobs[idx]).squeeze(1) - ret[idx]) ** 2).mean()
                 ent = dist.entropy().mean()
                 loss = pg + h["vf_coef"] * v_loss - h["ent_coef"] * ent
                 self.opt.zero_grad()
