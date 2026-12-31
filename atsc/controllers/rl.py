@@ -23,7 +23,8 @@ class RLController(Controller):
         if not obs:
             return {}
         trimmed = {a: o[:d] for a, o in obs.items()}
-        if getattr(env, "shield_on", False) and hasattr(self.agent, "_dist") and all(a in env.masks for a in obs):
+        masks = getattr(env, "masks", {}) or {}
+        if hasattr(self.agent, "_dist") and obs and all(a in masks for a in obs):
             # a shield-aware policy picks the best *allowed* phase (others get the env's fallback)
             return self.agent.act_batch(trimmed, greedy=True, masks={a: env.masks[a][0] for a in obs})
         return self.agent.act_batch(trimmed, greedy=True)

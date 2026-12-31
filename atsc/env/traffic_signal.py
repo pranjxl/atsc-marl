@@ -31,6 +31,16 @@ class TrafficSignal:
         self.reward_fn = cfg.get("reward", "diff_waiting_time")
         self.protected_only = bool(cfg.get("protected_turns_only", True))
         self.obs_wait = bool(cfg.get("obs_wait", False))
+        # Phase 6: "lane" = per-lane features (size depends on the junction); "phase" = per-phase
+        # features padded to max_phases, identical size at every junction -> one policy for any network
+        self.obs_mode = cfg.get("obs_mode", "lane")
+        self.max_phases = int(cfg.get("max_phases", 8))
+        # sensor faults (stress tests): the CONTROLLER's detectors are perturbed; the shield and the
+        # metrics read ground truth (an independent safety-rated detection layer)
+        sens = cfg.get("sensors", {}) or {}
+        self.noise = 0.0   # set per episode by the env (signal.sensors.noise may be a range)
+        self.dead_lanes: set = set()
+        self.rng = np.random.default_rng(0)
         self.wait_norm = float(cfg.get("obs_wait_norm", 120.0))
 
         spec = cfg.get("safety", {}) or {}
@@ -56,11 +66,14 @@ class TrafficSignal:
 
         # link k <-> character k of a phase state string
         self.links = [(l[0][0], l[0][1]) if l else None for l in links]
-        # movements (in_lane, out_lane) that have protected green 'G' in each green phase
+        # movements (in_lane, out_lane) released in each green phase (protected 'G', or a permissive
+        # 'g' kept because nothing protects it)
         self.phase_movements = [
-            [self.links[k] for k, ch in enumerate(s) if ch == "G" and self.links[k]]
+            [self.links[k] for k, ch in enumerate(s) if ch in "Gg" and self.links[k]]
             for s in self.green_states
         ]
+        # fixed-time plan "as deployed": the network's own green durations (real networks)
+        self.native_greens = [self.program_greens.get(st, 30.0) for st in self.green_states]
         self.phase_lanes = [list(dict.fromkeys(m[0] for m in mv)) for mv in self.phase_movements]
         # "key" lanes of a phase: protected in that phase only (drops right-turn lanes that are
         # green in several phases). Used by actuated control and Webster timing.
@@ -75,8 +88,15 @@ class TrafficSignal:
         self.phase_edge_moves = [list(dict.fromkeys((edge(a), edge(b)) for a, b in mv))
                                  for mv in self.phase_movements]
         self.in_edges = list(dict.fromkeys(edge(ln) for ln in self.lanes))
-        # pedestrians cross alongside the through movement: phases whose key lanes are straight lanes
-        self.through_phases = {i for i, k in enumerate(self.key_lanes) if k and all(l.endswith("_1") for l in k)}
+        # pedestrians cross alongside the through movement: phases that release a straight ('s') movement
+        direction = {}
+        for ln in self.lanes:
+            for link in conn.lane.getLinks(ln):
+                direction[(ln, link[0])] = link[6]
+        self.through_phases = {i for i, mv in enumerate(self.phase_movements)
+                               if any(direction.get(m) == "s" for m in mv)}
+        self.phase_in_lanes = [list(dict.fromkeys(a for a, _ in mv)) for mv in self.phase_movements]
+        self.phase_out_lanes = [list(dict.fromkeys(b for _, b in mv)) for mv in self.phase_movements]
         self.internal_out = []   # outgoing lanes that are another signal's approach (set by the env)
         self.preempt_target = None   # phase an approaching ambulance needs (set by the env each second)
 
@@ -97,18 +117,24 @@ class TrafficSignal:
     # ------------------------------------------------------------------ phases
     def _build_phases(self) -> None:
         logic = self.conn.trafficlight.getAllProgramLogics(self.id)[0]
+        self.program_greens = {p.state: p.duration for p in logic.phases}
         greens = []
         for p in logic.phases:
             s = p.state
             if "y" in s or not ("G" in s or "g" in s):
                 continue
-            if self.protected_only:
-                # 'g' = permissive (yield to oncoming). Permissive left-turners can enter the box,
-                # get stuck waiting for a gap and deadlock the junction. Protected-only makes every
-                # green phase conflict-free.
-                s = s.replace("g", "r")
-            if "G" in s and s not in greens:
+            if "G" in s and s not in greens or ("g" in s and s not in greens):
                 greens.append(s)
+        if self.protected_only:
+            # 'g' = permissive (yield to oncoming). Permissive left-turners can enter the box, get
+            # stuck waiting for a gap and deadlock the junction, so drop them - but only for links
+            # that some phase protects. On real junctions a turn may exist only as permissive; that
+            # one is kept, or it would never get a green at all.
+            n = len(greens[0])
+            protected = {k for st in greens for k in range(n) if st[k] == "G"}
+            greens = ["".join("r" if (c == "g" and k in protected) else c for k, c in enumerate(st))
+                      for st in greens]
+            greens = list(dict.fromkeys(st for st in greens if "G" in st or "g" in st))
         if not greens:
             raise ValueError(f"TLS {self.id} has no green phases")
         self.green_states = greens
@@ -126,9 +152,18 @@ class TrafficSignal:
     def n_actions(self) -> int:
         return len(self.green_states)
 
+    PHASE_FEATS = 7   # valid, current, queue, density, head wait, downstream occupancy, #lanes
+
     @property
     def obs_dim(self) -> int:
+        if self.obs_mode == "phase":
+            return self.max_phases * self.PHASE_FEATS + 2
         return self.n_actions + 2 + (3 if self.obs_wait else 2) * len(self.lanes)
+
+    @property
+    def agent_actions(self) -> int:
+        """Action-space size the agent sees: padded to max_phases in phase mode."""
+        return self.max_phases if self.obs_mode == "phase" else self.n_actions
 
     # ----------------------------------------------------------------- control
     def time_to_act(self, sim_time: float) -> bool:
@@ -240,14 +275,28 @@ class TrafficSignal:
         return np.array([starve, spill], dtype=np.float32)
 
     # ------------------------------------------------------------- observation
+    def sense(self, lane: str, value: float) -> float:
+        """What the controller's detector reports: 0 if the lane's detector is dead, else the true
+        value with multiplicative Gaussian noise."""
+        if lane in self.dead_lanes:
+            return 0.0
+        if self.noise:
+            return max(0.0, value * (1.0 + self.noise * float(self.rng.standard_normal())))
+        return value
+
+    def halting(self, lane: str) -> float:
+        return self.sense(lane, self.conn.lane.getLastStepHaltingNumber(lane))
+
     def lane_queue(self) -> np.ndarray:
-        return np.array([self.conn.lane.getLastStepHaltingNumber(l) for l in self.lanes], dtype=np.float32)
+        return np.array([self.halting(l) for l in self.lanes], dtype=np.float32)
 
     def lane_density(self) -> np.ndarray:
-        return np.array([self.conn.lane.getLastStepVehicleNumber(l) / self.lane_capacity[l]
+        return np.array([self.sense(l, self.conn.lane.getLastStepVehicleNumber(l)) / self.lane_capacity[l]
                          for l in self.lanes], dtype=np.float32)
 
     def observe(self) -> np.ndarray:
+        if self.obs_mode == "phase":
+            return self.observe_phases()
         phase = np.zeros(self.n_actions, dtype=np.float32)
         phase[self.green_idx] = 1.0
         can_switch = np.array([float(self.time_since_change >= self.min_green and not self.is_yellow),
@@ -264,20 +313,44 @@ class TrafficSignal:
             parts.append(np.clip(self.lane_max_wait() / self.wait_norm, 0, 1))
         return np.concatenate(parts)
 
+    def observe_phases(self) -> np.ndarray:
+        """Per-phase features, padded to max_phases (phases beyond that are dropped - none of the
+        networks used here has more than 4)."""
+        F, P = self.PHASE_FEATS, self.max_phases
+        out = np.zeros((P, F), dtype=np.float32)
+        lane_n = self.conn.lane.getLastStepVehicleNumber
+        for i in range(min(self.n_actions, P)):
+            ins, outs = self.phase_in_lanes[i], self.phase_out_lanes[i]
+            cap = sum(self.lane_capacity[l] for l in ins) or 1.0
+            q = sum(self.halting(l) for l in ins) / cap
+            d = sum(self.sense(l, lane_n(l)) for l in ins) / cap
+            w = max((self.sense(l, self.head_wait([l])) for l in ins), default=0.0) / self.wait_norm
+            occ = (np.mean([self.out_occupancy(b) for b in outs]) if outs else 0.0)
+            out[i] = [1.0, float(i == self.green_idx), min(q, 1), min(d, 1), min(w, 1), min(occ, 1),
+                      min(len(ins) / 6.0, 1)]
+        glob = [float(self.time_since_change >= self.min_green and not self.is_yellow),
+                min(self.time_since_change / 60.0, 1.0)]
+        return np.concatenate([out.ravel(), np.array(glob, dtype=np.float32)])
+
+    def padding_mask(self) -> np.ndarray:
+        m = np.zeros(self.agent_actions, dtype=bool)
+        m[:min(self.n_actions, self.agent_actions)] = True
+        return m
+
     def lane_max_wait(self) -> np.ndarray:
         v = self.conn.vehicle
         return np.array([max((v.getAccumulatedWaitingTime(x) for x in self.conn.lane.getLastStepVehicleIDs(l)),
                              default=0.0) for l in self.lanes], dtype=np.float32)
 
     # ------------------------------------------------- raw sensors (baselines)
-    def lane_count(self, lane: str) -> int:
-        return self.conn.lane.getLastStepVehicleNumber(lane)
+    def lane_count(self, lane: str) -> float:
+        return self.sense(lane, self.conn.lane.getLastStepVehicleNumber(lane))
 
-    def vehicles_near_stopline(self, lane: str, dist: float) -> int:
+    def vehicles_near_stopline(self, lane: str, dist: float) -> float:
         """Vehicles within `dist` m of the stop line - a virtual induction-loop zone."""
         L = self.lane_length[lane]
-        return sum(1 for v in self.conn.lane.getLastStepVehicleIDs(lane)
-                   if L - self.conn.vehicle.getLanePosition(v) <= dist)
+        return self.sense(lane, sum(1 for v in self.conn.lane.getLastStepVehicleIDs(lane)
+                                    if L - self.conn.vehicle.getLanePosition(v) <= dist))
 
     def phase_pressure(self, i: int, mode: str = "movement") -> float:
         """Max-pressure weight of green phase i: sum over its movements of (#upstream - #downstream).
@@ -292,7 +365,7 @@ class TrafficSignal:
             return float(sum(self.lane_count(a) - self.lane_count(b) for a, b in self.phase_movements[i]))
         if mode == "queue":
             # lane-level, but only *stopped* vehicles (what a queue detector actually measures)
-            h = self.conn.lane.getLastStepHaltingNumber
+            h = self.halting
             return float(sum(h(a) - h(b) for a, b in self.phase_movements[i]))
         counts = self.movement_counts()
         e = self.conn.edge
@@ -321,7 +394,8 @@ class TrafficSignal:
         return total
 
     def total_queue(self) -> float:
-        return float(self.lane_queue().sum())
+        """Ground truth (metrics and rewards never see sensor faults)."""
+        return float(sum(self.conn.lane.getLastStepHaltingNumber(l) for l in self.lanes))
 
     def pressure(self) -> float:
         inc = sum(self.conn.lane.getLastStepVehicleNumber(l) for l in self.lanes)

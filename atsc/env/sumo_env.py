@@ -37,6 +37,8 @@ class SumoEnv:
         self.gui = bool(e.get("gui", False))
         self.use_libsumo = bool(e.get("use_libsumo", False)) and not self.gui
         self.episode_seconds = int(e["episode_seconds"])
+        self.begin = int(e.get("begin", 0))            # real networks: demand starts at a clock time
+        self.scale = float(e.get("scale", 1.0))        # SUMO --scale: multiply the demand
         self.signal_cfg = cfg["signal"]
         # Phase 4 options
         self.critic_obs = bool(e.get("critic_obs", False))
@@ -60,7 +62,8 @@ class SumoEnv:
         self._make_signals()
         self.possible_agents = list(self.signals)
         self.obs_dims = {a: s.obs_dim for a, s in self.signals.items()}
-        self.n_actions = {a: s.n_actions for a, s in self.signals.items()}
+        self.n_actions = {a: s.agent_actions for a, s in self.signals.items()}
+        self.phase_mode = any(s.obs_mode == "phase" for s in self.signals.values())
         self._close_sim()
 
     # ---------------------------------------------------------------- lifecycle
@@ -71,6 +74,8 @@ class SumoEnv:
             "-n", self.net_file,
             "-r", self.route_file,
             "--seed", str(seed),
+            "--begin", str(self.begin),
+            "--scale", str(self.scale),
             "--time-to-teleport", str(e.get("time_to_teleport", 300)),
             "--waiting-time-memory", str(self.episode_seconds),  # keep full waiting history per vehicle
             "--no-step-log", "true",
@@ -115,11 +120,31 @@ class SumoEnv:
     # -------------------------------------------------------------- topology
     SLOTS = ("N", "E", "S", "W")
 
+    def _sample_sensor_faults(self, seed: int) -> None:
+        """Per episode: which approach-lane detectors are dead and how noisy the rest are.
+        signal.sensors.fail / .noise may be a number, or [low, high] to draw a new level every
+        episode (domain randomisation for robust training)."""
+        sens = self.signal_cfg.get("sensors", {}) or {}
+        rng = np.random.default_rng(10_000 + int(seed))
+        draw = lambda v: float(rng.uniform(*v)) if isinstance(v, (list, tuple)) else float(v or 0.0)  # noqa: E731
+        frac, noise = draw(sens.get("fail", 0.0)), draw(sens.get("noise", 0.0))
+        for i, s in enumerate(self.signals.values()):
+            s.rng = np.random.default_rng(20_000 + int(seed) * 1000 + i)
+            s.noise = noise
+            s.dead_lanes = {ln for ln in s.lanes if rng.random() < frac} if frac > 0 else set()
+
     def _find_neighbours(self) -> None:
         """neighbours[a] = {"N": id|None, "E": ..., "S": ..., "W": ...}: signalised junctions that feed
         an incoming edge of `a`, placed in the slot matching their compass direction."""
         c = self.conn
         self.neighbours = {}
+        try:
+            self._find_neighbours_unsafe(c)
+        except Exception:   # real networks: a joined-junction TLS id may not be a junction id
+            self.neighbours = {a: dict.fromkeys(self.SLOTS) for a in self.signals}
+        self._nbr_last = {(a, j): 0.0 for a, sl in self.neighbours.items() for j in sl.values() if j}
+
+    def _find_neighbours_unsafe(self, c) -> None:
         for a, sig in self.signals.items():
             ax, ay = c.junction.getPosition(a)
             slots = dict.fromkeys(self.SLOTS)
@@ -131,7 +156,6 @@ class SumoEnv:
                     key = ("E" if dx > 0 else "W") if abs(dx) > abs(dy) else ("N" if dy > 0 else "S")
                     slots[key] = u
             self.neighbours[a] = slots
-        self._nbr_last = {(a, j): 0.0 for a, sl in self.neighbours.items() for j in sl.values() if j}
 
     @property
     def critic_dim(self) -> int:
@@ -170,10 +194,16 @@ class SumoEnv:
 
     def _infos(self, acting, extra=None) -> dict:
         infos = {a: dict(extra or {}) for a in acting}
-        if self.shield_on:
+        if self.shield_on or self.phase_mode:
             for a in acting:
-                self.masks[a] = self.signals[a].action_mask()
-                infos[a]["action_mask"] = self.masks[a][0]
+                sig = self.signals[a]
+                mask, forced = sig.action_mask() if self.shield_on else (np.ones(sig.n_actions, bool), False)
+                if self.phase_mode:   # pad to max_phases; padded slots are never allowed
+                    full = sig.padding_mask()
+                    full[:len(mask)] &= mask[:len(full)]
+                    mask = full
+                self.masks[a] = (mask, forced)
+                infos[a]["action_mask"] = mask
         if self.costs_on:
             cw = float(self.spec.get("cost_wait", 60))
             for a in acting:
@@ -203,7 +233,9 @@ class SumoEnv:
         self._episode += 1
         self._start(seed)
         self._make_signals()
+        self._sample_sensor_faults(seed)
         self.agents = list(self.possible_agents)
+        self.masks = {}
         self._reset_metrics()
         obs = {a: s.observe() for a, s in self.signals.items()}
         return obs, self._infos(self.agents)
@@ -214,7 +246,7 @@ class SumoEnv:
             sig = self.signals[a]
             if sig.time_to_act(t):
                 forced = False
-                if self.shield_on and a in self.masks:
+                if (self.shield_on or self.phase_mode) and a in self.masks:
                     mask, forced = self.masks[a]
                     if not mask[int(act)]:
                         # unsafe choice: take the only allowed phase if forced, else keep the current one
@@ -232,10 +264,10 @@ class SumoEnv:
             self._update_metrics()
             if preempt:
                 self._update_preemption(t)
-            if t >= self.episode_seconds or any(s.time_to_act(t) for s in self.signals.values()):
+            if t >= self.begin + self.episode_seconds or any(s.time_to_act(t) for s in self.signals.values()):
                 break
 
-        done = t >= self.episode_seconds
+        done = t >= self.begin + self.episode_seconds
         acting = [a for a, s in self.signals.items() if s.time_to_act(t) or done]
         obs = {a: self.signals[a].observe() for a in acting}
         rewards = {a: self.signals[a].reward() for a in acting}
@@ -367,7 +399,7 @@ class SumoEnv:
             "v_all_red": sum(s.violations["all_red"] for s in sigs),     # greens with no clearance
             "v_ped": sum(s.violations["ped"] for s in sigs),             # through greens cut short
             "v_max_red": sum(s.violations["max_red"] for s in sigs),     # movements held red > max_red
-            "spill_lanes": self._spill_lane_s / max(t, 1.0),             # avg number of full internal lanes
+            "spill_lanes": self._spill_lane_s / max(t - self.begin, 1.0),  # avg number of full internal lanes
             "long_wait_pct": 100.0 * float(np.mean(np.array(wait) > long_wait)) if wait else 0.0,
             "interventions": sum(s.interventions for s in sigs),
             "ev_count": len(ev_t),

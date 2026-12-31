@@ -42,9 +42,13 @@ class FixedTimeController(Controller):
     name = "fixed_time"
 
     def __init__(self, cfg: dict):
-        self.greens = list(cfg.get("greens", [30, 10, 30, 10]))
+        g = cfg.get("greens", [30, 10, 30, 10])
+        self.native = g == "native"          # use each signal's own deployed plan (real networks)
+        self.greens = [] if self.native else list(g)
 
     def green_for(self, sig, i: int) -> float:
+        if self.native:
+            return sig.native_greens[i]
         return self.greens[i % len(self.greens)]
 
     def act(self, env, obs):
@@ -198,6 +202,10 @@ def make_controller(name: str, cfg: dict, scenario: str | None = None, seed: int
         return RandomController(seed=seed)
     if name == "fixed_time":
         return FixedTimeController(b.get("fixed_time", {}))
+    if name == "native":
+        ft = FixedTimeController({"greens": "native"})
+        ft.name = "native"
+        return ft
     if name == "webster":
         sc = scenario or "peak"
         scen = cfg["demand"]["scenarios"][sc]
@@ -215,5 +223,5 @@ def make_controller(name: str, cfg: dict, scenario: str | None = None, seed: int
     raise ValueError(f"unknown controller '{name}'")
 
 
-CONTROLLERS = ["random", "fixed_time", "webster", "actuated", "max_pressure",
+CONTROLLERS = ["random", "fixed_time", "native", "webster", "actuated", "max_pressure",
                "max_pressure_lane", "max_pressure_movement"]

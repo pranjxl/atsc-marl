@@ -58,9 +58,16 @@ def apply_overrides(cfg: Config, overrides: Iterable[str]) -> Config:
 
 
 def _deep_merge(base: dict, child: dict) -> dict:
+    """Child values win; dicts merge recursively - unless the child dict has `_replace: true`,
+    in which case it replaces the inherited dict entirely (e.g. a different set of scenarios)."""
     out = dict(base)
     for k, v in child.items():
-        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+        if isinstance(v, dict) and v.get("_replace"):
+            out[k] = {kk: vv for kk, vv in v.items() if kk != "_replace"}
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
     return out
 
 

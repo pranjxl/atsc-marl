@@ -1,0 +1,19 @@
+# Phase 6: the 4x4 safety grid with the junction-agnostic per-phase observation.
+# A policy trained here can run on any junction (real networks below inherit these settings).
+base: safety4x4.yaml
+
+signal:
+  obs_mode: phase        # per-phase features padded to max_phases (58-dim at every junction)
+  max_phases: 8
+  sensors:
+    noise: 0.0           # multiplicative Gaussian noise on the controller's detector counts
+    fail: 0.0            # fraction of approach-lane detectors dead (stuck at 0) per episode
+
+agents:
+  ppo:
+    hidden: [64, 64]     # per-phase scorer: tiny, and the same weights at every junction
+
+demand:
+  scenarios:
+    surge:               # stress test: a 2x demand spike for 15 minutes in the middle of the hour
+      profile: [[0, 1200, 1.0], [1200, 2100, 2.0], [2100, 3600, 1.0]]

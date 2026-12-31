@@ -1,0 +1,31 @@
+# Phase 6: real network - Ingolstadt (InTAS), 7 signals on a corridor, real demand (RESCO benchmark).
+# Get the files first:  python scripts/fetch_resco.py ingolstadt7
+base: phase4x4.yaml
+
+network:
+  _replace: true
+  type: external
+  out_dir: nets/real/ingolstadt7
+
+env:
+  net_file: nets/real/ingolstadt7/ingolstadt7.net.xml
+  route_file: nets/real/ingolstadt7/ingolstadt7.rou.xml
+  begin: 57600              # the benchmark hour (RESCO setting)
+  episode_seconds: 3600
+
+demand:
+  _replace: true
+  scenarios:
+    real:                # the recorded demand
+      route_file: nets/real/ingolstadt7/ingolstadt7.rou.xml
+    real_heavy:          # stress test: the same demand x1.3
+      route_file: nets/real/ingolstadt7/ingolstadt7.rou.xml
+      scale: 1.3
+
+eval:
+  controllers: [native, actuated, max_pressure]
+  scenarios: [real, real_heavy]
+
+train:
+  scenarios: [real, real_heavy]
+  episodes: 150

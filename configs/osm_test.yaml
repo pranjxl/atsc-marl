@@ -1,0 +1,41 @@
+# Phase 6: OSM pipeline test on a real OSM extract from SUMO test data (right-hand traffic).
+#   1. python scripts/fetch_osm.py --config configs/vijayawada.yaml      (needs internet)
+#   2. python scripts/build_network.py --config configs/vijayawada.yaml
+# The default box is roughly central Vijayawada around MG Road / Benz Circle - check it on
+# openstreetmap.org and adjust (south, west, north, east) to the corridor you want.
+base: phase4x4.yaml
+
+network:
+  _replace: true
+  type: osm
+  osm_file: nets/osm_test/osm_bbox.osm.xml.gz
+  out_dir: nets/osm_test
+  bbox: [16.495, 80.625, 16.515, 80.665]
+  lefthand: false
+  yellow_time: 3
+
+env:
+  net_file: nets/osm_test/net.net.xml
+  route_file: nets/osm_test/peak.rou.xml
+  begin: 0
+  episode_seconds: 3600
+
+demand:
+  _replace: true
+  fringe_factor: 10       # most trips start/end at the edge of the map -> through traffic on the corridor
+  min_distance: 300
+  scenarios:
+    off_peak:
+      period: 3.0         # s between new trips (~1200 veh/h)
+    peak:
+      profile: [[0, 900, 2.0], [900, 2700, 1.2], [2700, 3600, 1.6]]
+    rush:
+      profile: [[0, 900, 1.5], [900, 2700, 0.9], [2700, 3600, 1.2]]
+
+eval:
+  controllers: [native, actuated, max_pressure]
+  scenarios: [off_peak, peak, rush]
+
+train:
+  scenarios: [off_peak, peak, rush]
+  episodes: 150

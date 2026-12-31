@@ -1,0 +1,31 @@
+# Phase 6: real network - Cologne (TAPASCologne), 8 signals on a corridor, real demand (RESCO benchmark).
+# Get the files first:  python scripts/fetch_resco.py cologne8
+base: phase4x4.yaml
+
+network:
+  _replace: true
+  type: external
+  out_dir: nets/real/cologne8
+
+env:
+  net_file: nets/real/cologne8/cologne8.net.xml
+  route_file: nets/real/cologne8/cologne8.rou.xml
+  begin: 25200              # the benchmark hour (RESCO setting)
+  episode_seconds: 3600
+
+demand:
+  _replace: true
+  scenarios:
+    real:                # the recorded demand
+      route_file: nets/real/cologne8/cologne8.rou.xml
+    real_heavy:          # stress test: the same demand x1.3
+      route_file: nets/real/cologne8/cologne8.rou.xml
+      scale: 1.3
+
+eval:
+  controllers: [native, actuated, max_pressure]
+  scenarios: [real, real_heavy]
+
+train:
+  scenarios: [real, real_heavy]
+  episodes: 150

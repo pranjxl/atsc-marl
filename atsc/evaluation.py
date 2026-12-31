@@ -40,9 +40,15 @@ def label_of(spec: str) -> str:
 
 
 def scenario_cfg(cfg: Config, scenario: str) -> Config:
+    """Point the env at a scenario: by default <network.out_dir>/<scenario>.rou.xml; a scenario entry
+    may instead give its own `route_file` and/or a demand `scale` (real networks)."""
     c = cfg.copy()
-    route = Path(cfg.network.out_dir) / f"{scenario}.rou.xml"
-    return apply_overrides(c, [f"env.route_file={route.as_posix()}"])
+    sc = (cfg.get("demand", {}).get("scenarios", {}) or {}).get(scenario, {}) or {}
+    route = Path(sc.get("route_file") or Path(cfg.network.out_dir) / f"{scenario}.rou.xml")
+    ov = [f"env.route_file={route.as_posix()}"]
+    if "scale" in sc:
+        ov.append(f"env.scale={sc['scale']}")
+    return apply_overrides(c, ov)
 
 
 def run_episode(env, controller, seed: int) -> tuple[dict, list[float]]:
@@ -170,7 +176,7 @@ def paired_comparison(rows: list[dict], metrics=("avg_wait", "p95_wait"), baseli
     for sc in dict.fromkeys(r["scenario"] for r in rows):
         sel = [r for r in rows if r["scenario"] == sc]
         ctrls = list(dict.fromkeys(r["controller"] for r in sel))
-        base = [c for c in ctrls if c in baselines]
+        base = [c for c in ctrls if split_shield(c)[0] in baselines]   # 'actuated+shield' counts too
         if reference is None and not base:
             continue
         mean_of = lambda c: np.mean([r["avg_wait"] for r in sel if r["controller"] == c])  # noqa: E731

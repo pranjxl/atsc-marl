@@ -29,6 +29,16 @@ def main():
             demand = {**{k: v for k, v in cfg.demand.items() if k != "scenarios"}, **sc}
             print(f"routes   -> {build_grid_routes(out, cfg.network, demand, name)}")
         return
+    if cfg.network.type == "external":   # a ready-made .net.xml (real network): nothing to generate
+        for f in (cfg.env.net_file, *[sc.get("route_file", "") for sc in cfg.demand.scenarios.values()]):
+            if f and not Path(f).exists():
+                raise SystemExit(f"missing {f} - run `python scripts/fetch_resco.py` (or fetch_osm.py) first")
+        print(f"external network ok -> {cfg.env.net_file}")
+        return
+    if cfg.network.type == "osm":
+        from atsc.networks.osm import build_osm
+        build_osm(cfg)
+        return
     if cfg.network.type != "single_intersection":
         raise SystemExit(f"unknown network type '{cfg.network.type}'")
     net = build_single_intersection(out, cfg.network)

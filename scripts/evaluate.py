@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from atsc.config import load_config, save_config  # noqa: E402
 from atsc.evaluation import (evaluate, label_of, markdown_table, paired_comparison, safety_table,  # noqa: E402
-                             summarize)
+                             scenario_cfg, summarize)
 
 
 def write_csv(path, rows):
@@ -51,8 +51,9 @@ def main():
     n = args.seeds or cfg.eval.seeds
     seeds = [cfg.eval.seed_offset + i for i in range(n)]
     for sc in scenarios:
-        if not (Path(cfg.network.out_dir) / f"{sc}.rou.xml").exists():
-            raise SystemExit(f"Missing routes for '{sc}' - run `python scripts/build_network.py` first.")
+        if not Path(scenario_cfg(cfg, sc).env.route_file).exists():
+            raise SystemExit(f"Missing routes for '{sc}' - run `python scripts/build_network.py` first "
+                             "(real networks: scripts/fetch_resco.py / fetch_osm.py).")
 
     out = Path(cfg.run_dir) / f"eval_{time.strftime('%Y%m%d_%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)

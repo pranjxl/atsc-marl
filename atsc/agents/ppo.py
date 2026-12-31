@@ -28,6 +28,8 @@ DEFAULTS = dict(
     critic_dim=None,   # None -> critic sees the actor's obs (PPO / IPPO); int -> separate input (MAPPO)
     # Phase 5 - Lagrangian PPO: maximise reward s.t. E[cost_k] <= budget_k per decision
     lagrangian=False, cost_budgets=None, lambda_lr=0.05, lambda_max=20.0,
+    # Phase 6 - junction-agnostic networks for obs_mode="phase": {"P": 8, "F": 7, "G": 2}
+    phase_net=None,
 )
 
 
@@ -49,15 +51,25 @@ class PPOAgent:
         self.critic_dim = int(h["critic_dim"] or obs_dim)
         if h["critic_dim"]:
             self.algo = "mappo"
-        self.actor = mlp(obs_dim, n_actions, h["hidden"], act=nn.Tanh, out_gain=0.01)
-        self.critic = mlp(self.critic_dim, 1, h["hidden"], act=nn.Tanh, out_gain=1.0)
+        pn = h["phase_net"]
+        if pn:
+            from atsc.agents.phase_net import PhaseActor, PhaseCritic
+            P, F, G = int(pn["P"]), int(pn["F"]), int(pn["G"])
+            assert P * F + G == obs_dim and n_actions == P, "phase_net shape must match the observation"
+            self.actor = PhaseActor(P, F, G, h["hidden"])
+            self.critic = PhaseCritic(P, F, G, h["hidden"])
+            self._cost_net = lambda k: PhaseCritic(P, F, G, h["hidden"], out=k)  # noqa: E731
+        else:
+            self.actor = mlp(obs_dim, n_actions, h["hidden"], act=nn.Tanh, out_gain=0.01)
+            self.critic = mlp(self.critic_dim, 1, h["hidden"], act=nn.Tanh, out_gain=1.0)
+            self._cost_net = lambda k: mlp(self.critic_dim, k, h["hidden"], act=nn.Tanh, out_gain=1.0)  # noqa: E731
         params = list(self.actor.parameters()) + list(self.critic.parameters())
         self.lagrangian = bool(h["lagrangian"])
         if self.lagrangian:
             self.budgets = np.array(h["cost_budgets"], dtype=np.float32)
             self.n_costs = len(self.budgets)
             # one value head per cost: expected discounted future cost from this state
-            self.cost_critic = mlp(self.critic_dim, self.n_costs, h["hidden"], act=nn.Tanh, out_gain=1.0)
+            self.cost_critic = self._cost_net(self.n_costs)
             params += list(self.cost_critic.parameters())
             self.lambdas = np.zeros(self.n_costs, dtype=np.float32)
         self.params = params

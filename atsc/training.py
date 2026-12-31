@@ -93,6 +93,12 @@ def train(cfg: Config, algo: str, out_dir: Path, log=None) -> Path:
     hp = dict(cfg.agents[algo])
     if algo == "mappo":
         hp["critic_dim"] = probe.critic_dim
+    sig0 = probe.signals[a0] if probe.signals else None
+    if sig0 is None:
+        probe.reset(seed=0)
+        sig0 = probe.signals[a0]
+    if sig0.obs_mode == "phase":
+        hp["phase_net"] = {"P": sig0.max_phases, "F": sig0.PHASE_FEATS, "G": 2}
     # Agents count transitions, and one decision of N signals = N transitions. Scale the schedules
     # that are meant per *decision* so they mean the same thing on 1 or 16 intersections.
     n = len(probe.possible_agents)

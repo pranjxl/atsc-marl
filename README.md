@@ -11,8 +11,8 @@ PyTorch implementations of DQN, PPO, MAPPO and Lagrangian PPO (no Stable-Baselin
 | 3 | 2×2 and 4×4 grids, independent learners sharing one network (IPPO / IDQN) | ✅ |
 | 4 | MAPPO (neighbour critic) + cooperative reward, factorial study, green-wave analysis | ✅ |
 | 5 | Safety spec, shield (action masking), Lagrangian PPO, ambulance pre-emption | ✅ |
-| 6 | Real OSM network, robustness tests | ⏳ |
-| 7 | Dashboard, report | |
+| 6 | Junction-agnostic agent, real networks (Cologne, Ingolstadt, OSM import), stress tests, robust training | ✅ |
+| 7 | Dashboard, report | ⏳ |
 
 ## Setup (Windows, PowerShell)
 
@@ -33,7 +33,7 @@ python scripts/run_controller.py --controller actuated env.gui=true   # watch an
 python scripts/run_controller.py --controller webster --scenario rush
 python scripts/evaluate.py                                        # full baseline table (150 episodes)
 python scripts/evaluate.py eval.workers=8                         # use more cores
-python -m pytest -q                                               # 41 tests
+python -m pytest -q                                               # 50 tests
 ```
 
 Controllers: `random`, `fixed_time`, `webster`, `actuated`, `max_pressure`, and the ablation variants
@@ -89,6 +89,23 @@ python scripts/run_controller.py --config configs/safety4x4.yaml --controller ac
 
 Append `+shield` to any controller to run it with the shield, or `+timing` for the timing rules only.
 
+## Real networks and stress tests (Phase 6)
+
+```powershell
+python scripts/fetch_resco.py                                     # Cologne-8 + Ingolstadt-7 (downloaded, not bundled)
+python scripts/evaluate.py --config configs/real_cologne8.yaml --controllers native native+shield rl=checkpoints/phase6/p6_cologne8.pt+shield
+python scripts/train.py --config configs/real_cologne8.yaml --algo ppo signal.neighbor_reward_weight=0.5 signal.shield.enabled=true agents.ppo.lagrangian=true
+
+# your own city from OpenStreetMap (needs internet for step 1)
+python scripts/fetch_osm.py --config configs/vijayawada.yaml       # edit network.bbox first
+python scripts/build_network.py --config configs/vijayawada.yaml
+python scripts/evaluate.py --config configs/vijayawada.yaml --controllers native+shield actuated+shield transfer=checkpoints/phase6/p6_robust.pt+shield
+
+# stress tests: sensor noise, dead detectors, a 2x surge
+python scripts/build_network.py --config configs/phase4x4.yaml
+python scripts/evaluate.py --config configs/phase4x4.yaml --scenarios peak --controllers actuated+shield rl=checkpoints/phase5/s_shield_lag.pt+shield signal.obs_mode=lane signal.sensors.fail=0.2
+```
+
 ## Layout
 
 ```
@@ -99,17 +116,19 @@ atsc/
   controllers/rl.py      wraps a trained checkpoint as a controller
   agents/dqn.py          Double + dueling DQN, replay buffer, target network
   agents/ppo.py          PPO-clip, GAE, truncation bootstrapping, reward scaling, multi-agent streams
+  agents/phase_net.py    junction-agnostic per-phase actor / critic (FRAP-style)
   agents/common.py       MLP, running stats, save/load
   training.py            training loop (multi-agent API, parameter sharing, MAPPO critic inputs)
-  networks/grid.py       N×M grid generator + boundary-to-boundary demand
+  networks/grid.py       N×M grid generator + boundary-to-boundary demand (+ ambulances)
+  networks/osm.py        OpenStreetMap import (netconvert) + randomTrips demand
   networks/build.py      generates the intersection (netconvert) and Bernoulli-arrival demand
   env/traffic_signal.py  one signal = one agent: phases, yellow insertion, min-green, obs, reward
   env/sumo_env.py        multi-agent env with a PettingZoo-parallel-style API
   utils/sumo_utils.py    finds SUMO binaries on Windows/Linux
 configs/single_intersection.yaml
 scripts/build_network.py, run_controller.py, evaluate.py, train.py, reward_ablation.py, plot_training.py,
-        analyze_coordination.py
-tests/test_env.py, test_baselines.py, test_agents.py, test_grid.py, test_mappo.py
+        analyze_coordination.py, fetch_resco.py, fetch_osm.py
+tests/test_env.py, test_baselines.py, test_agents.py, test_grid.py, test_mappo.py, test_safety.py, test_phase6.py
 docs/  learning curves and the Phase 2 results table
 ```
 
@@ -453,3 +472,70 @@ shield 145.3 s, actuated + shield 177.5 s; teleports 2.2 / 6.0 / 14.3. Unconstra
    pedestrian minimums, the rush demand exceeds what a safe signal can serve. Every safe controller has some
    max-red violations and teleports there. A guarantee would need demand management (gating at the grid edge)
    or longer cycles; that's a Phase 6 robustness question.
+
+## Phase 6 results: real networks and robustness
+
+**A junction-agnostic agent.** Real junctions differ: Cologne's 8 signals have 2–4 phases and 2–6 lanes,
+Ingolstadt's have 2–3 phases and up to 12 lanes, many with permissive turns. A per-lane observation has a
+different size at every junction, so it can't transfer. With `signal.obs_mode=phase`, each signal reports
+7 features per phase (exists, is current, queue, density, longest wait, downstream fullness, number of lanes),
+padded to 8 phases, plus 2 globals: 58 numbers at every junction. The actor scores every phase with the same
+small MLP (`agents/phase_net.py`), and the critic mean-pools phase embeddings. The policy is 4,865 parameters
+and has no idea how many phases or lanes it controls (tested: permutation-equivariant, runs unchanged on
+junctions it never saw). Two generalisations were needed for real junctions: through phases are detected from
+SUMO's link directions, and "protected turns only" keeps a permissive turn when no phase protects it (otherwise
+that turn would never get a green).
+
+**Real networks**: the RESCO benchmark corridors with recorded demand: **Cologne** (8 signals, 07:00–08:00)
+and **Ingolstadt** (7 signals, 16:00–17:00), each at real demand and ×1.3. `native` is the signal plan that ships
+with the network ("as deployed"). Every adaptive controller runs with the Phase 5 shield; agents are PPO +
+co-op reward + Lagrangian, as in Phase 5. Full tables: `docs/phase6_real_paired.md`.
+
+| Avg wait (s), 10 seeds | Cologne real | Cologne ×1.3 | Ingolstadt real | Ingolstadt ×1.3 |
+|---|---|---|---|---|
+| native (deployed, **not** safe: no all-red) | 117.3 | 118.5 | 183.1 | 304.7 |
+| native + shield | 128.8 | 131.4 | 143.5 | 246.7 |
+| actuated + shield | 137.5 | 175.1 | 45.2 | 48.3 |
+| max_pressure + shield | 173.9 | 210.1 | **36.1** | 40.9 |
+| **RL trained on this network** + shield | **81.9** | **99.0** | 36.2 | **40.3** |
+| RL trained on the grid only (zero-shot) + shield | 106.8 | 124.0 | 75.0–80.7 | 93.6–104.0 |
+
+- **Cologne: −30% vs the deployed plan.** The in-domain agent cuts average wait by **35.4 s** [95% CI −38.7, −32.1]
+  and P95 by 192 s against the deployed plan, while meeting a safety spec the deployed plan doesn't, and by
+  **47.0 s** against the deployed plan made safe. Every classic adaptive controller is *worse* than the deployed
+  plan here: this corridor's fixed plan is well tuned, and only the learned controller beats it.
+- **Ingolstadt: the deployed plan is poor, and RL ties the best adaptive controller.** Max-pressure, actuated and
+  RL all cut waits by ~75–80%. RL ties max-pressure on average wait (+0.1 s [−0.4, +0.7]) with fewer teleports
+  (−5.9 per hour) and the best tail.
+- **Zero-shot transfer works, but only partly.** The grid-trained policy, never shown either city, beats the
+  safe deployed plan on both (Cologne −22 s with the final checkpoint, Ingolstadt −63 to −69 s), so it learned something general about signal
+  control. It falls well short of in-domain training and of max-pressure on Ingolstadt. Generality costs on the
+  grid too: the phase-based agent reaches ~83 s at peak in validation vs ~65 s for the per-lane agent, because
+  pooling lanes per phase throws away detail. In practice: pre-train general, fine-tune per corridor.
+
+**OpenStreetMap import.** `fetch_osm.py` + `build_network.py` turn any bounding box into a SUMO network with demand
+(`configs/vijayawada.yaml`: central Vijayawada, left-hand traffic). OSM's servers are blocked in the build
+environment, so the pipeline was validated end-to-end on a real OSM extract from SUMO's test data
+(`configs/osm_test.yaml`, file `tests/complex/tutorial/gtfs/data/osm_bbox.osm.xml.gz` from the
+SUMO repository, copied to `nets/osm_test/`: 33 tagged signals, merged by netconvert into 5 signalised junctions). There, generated
+demand saturates the unsignalised junctions in peak and rush (~110 teleports for every controller), so signal
+control barely matters. Calibrating demand is the first step for a real city import.
+
+**Stress tests** (4×4 grid, shield on, 10 seeds; only the controller's detectors are perturbed, while the shield
+and the metrics see ground truth). Full tables: `docs/phase6_robustness.md`.
+
+| Avg wait (s) | Clean (peak) | 20% sensor noise | 20% detectors dead | 2× surge (15 min) |
+|---|---|---|---|---|
+| actuated + shield | 80.2 | 80.5 | 103.0 | 151.8 |
+| max_pressure + shield | 74.6 | 76.4 | 115.0 | 118.7 |
+| RL (Phase 5 shield + Lagrangian) | **65.2** | **66.3** | 103.0 | **105.9** |
+| RL robust (trained with random faults) | 72.4 | 72.2 | **90.2** | 108.3 |
+
+- **Noise is harmless** (+1 s for everyone): every controller averages over many cars.
+- **Dead detectors are the real threat.** A dead detector reads "empty", so demand-responsive controllers stop
+  serving that lane, and every controller loses 23–40 s. The standard RL agent loses its whole lead and ties
+  actuated. The max-red shield still caps the damage, since it reads ground truth.
+- **Domain randomisation fixes it, at a price.** Training with 0–30% dead detectors and 0–20% noise drawn per
+  episode gives the best controller under failure (**−12.8 s** [−17.4, −8.2] vs the standard agent, P95 −40 s),
+  but costs 7 s in clean conditions. Which agent to deploy depends on how reliable the detectors are.
+- **Surges:** RL stays best (actuated degrades badly and unpredictably: ±33 s across seeds).
