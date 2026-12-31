@@ -540,6 +540,22 @@ SUMO repository, copied to `nets/osm_test/`: 33 tagged signals, merged by netcon
 demand saturates the unsignalised junctions in peak and rush (~110 teleports for every controller), so signal
 control barely matters. Calibrating demand is the first step for a real city import.
 
+**Vijayawada** (`configs/vijayawada.yaml`: OSM import of central Vijayawada, left-hand traffic, 8 tagged signals,
+generated demand; 10 seeds, all shielded):
+
+| Avg wait (s) | Off-peak | Peak | Rush |
+|---|---|---|---|
+| deployed plan (from OSM / netconvert) | 6.4 | 7.5 | 23.8 |
+| actuated | 4.3 | 4.9 | **19.2** |
+| max_pressure | **2.7** | **4.3** | 19.8 |
+| RL trained on the grid only (zero-shot) | 7.4 | 9.1 | 22.7 |
+
+The zero-shot policy loses to every adaptive baseline here (+4.7 / +4.8 s vs max-pressure off-peak and at peak,
++3.5 s vs actuated in rush, all significant). Traffic is light, so the junctions barely interact. Next step: train on
+the corridor itself, as for Cologne (`python scripts/train.py --config configs/vijayawada.yaml --algo ppo
+signal.neighbor_reward_weight=0.5 signal.shield.enabled=true agents.ppo.lagrangian=true`), ideally after calibrating
+demand to real counts.
+
 **Stress tests** (4×4 grid, shield on, 10 seeds; only the controller's detectors are perturbed, while the shield
 and the metrics see ground truth). Full tables: `docs/phase6_robustness.md`.
 
@@ -583,6 +599,7 @@ and the metrics see ground truth). Full tables: `docs/phase6_robustness.md`.
   ambulance priority.
 - Cut average vehicle waiting time by 30% vs the deployed signal plan on a real Cologne corridor (10 seeds, 95% CI),
   and by 12% vs max-pressure on a 16-signal grid under identical safety rules.
-- Designed a 4.9k-parameter junction-agnostic policy that runs unchanged on any intersection; made it robust to
+- Designed a 4.9k-parameter junction-agnostic policy that runs unchanged on any intersection (imported a Vijayawada
+  corridor from OpenStreetMap to test it); made it robust to
   failed detectors with randomised training (−12.8 s wait with 20% sensors down).
 - Wrote the evaluation harness (paired seeds, confidence intervals, 50 tests) and an interactive replay dashboard.
