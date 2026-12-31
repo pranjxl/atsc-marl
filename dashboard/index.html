@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic signal replay</title>
+<meta name="claude:search" content="A replay dashboard for adaptive traffic signal control. Two synchronised top-down animations of a road network show the same traffic under different signal controllers, with play, scrub and speed controls, a full-hour chart of stopped vehicles and outcome bars. Dark asphalt look with real signal colours; it resembles a traffic management centre screen or a SUMO simulation viewer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* Night junction: asphalt ground, white markings, the signal's own red / amber / green. One palette in both themes. */
+body{color-scheme:dark}
+:root{--bg:#15171a;--road:#2b2f36;--panel:#1d2024;--line:#33383f;--ink:#eef0f2;--mute:#9aa1a9;--go:#34d27b;--amber:#ffc233;--stop:#ff4a4a;--c1:#338ced;--c2:#e76624;--c3:#00a888}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Overpass,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+h1,h2{font-weight:800;line-height:1.05;margin:0}
+h1{font-size:clamp(30px,4.4vw,48px);max-width:24ch}
+h2{font-size:clamp(24px,3vw,34px);margin-bottom:14px}
+p{max-width:70ch}
+.mute{color:var(--mute)}
+small,.small{font-size:13px}
+button,select{font:inherit;font-size:16px;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:8px;min-height:44px;padding:0 14px;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+header.band{padding-bottom:18px}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px 28px;margin-top:28px}
+.fig b{display:block;font-size:clamp(34px,4.4vw,48px);font-weight:800;line-height:1}
+.fig b.go{color:var(--go)}
+.fig span{color:var(--mute);font-size:15px}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:600}
+</style>
+<header class="band">
+<div class="wrap">
+<h1>Learned signals cut waiting by 30% on a real Cologne corridor</h1>
+<p class="mute">Multi-agent reinforcement learning with a safety shield, replayed against the plans it competes with: same traffic, same seed, side by side.</p>
+<div class="tabs" role="group" aria-label="Scene">
+<button id="tab-cologne8_real" data-scene="cologne8_real" aria-pressed="true">Cologne, recorded demand</button>
+<button id="tab-grid4x4_peak" data-scene="grid4x4_peak" aria-pressed="false">4×4 grid, peak hour</button>
+</div>
+</div>
+</header>
+
+<style>
+.replay{background:#101215;padding-top:20px}
+.stage{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px}
+.view{position:relative;background:var(--bg);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.view canvas{display:block;width:100%;aspect-ratio:4/3;background:var(--bg)}
+.view .top{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.view .top select{flex:1 1 200px}
+.read{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:10px 12px;border-top:1px solid var(--line)}
+.read div{font-size:13px;color:var(--mute)}
+.read b{display:block;font-size:22px;color:var(--ink);font-weight:800;line-height:1.1}
+.ctl{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:16px}
+.ctl input[type=range]{flex:1 1 260px;accent-color:var(--amber);height:44px}
+.clock{font-size:22px;font-weight:800;min-width:5.5em}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:12px;font-size:13px;color:var(--mute);align-items:center}
+.key i{display:inline-block;width:14px;height:6px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.load{padding:40px 12px;text-align:center;color:var(--mute)}
+</style>
+<section class="band replay" aria-label="Replay">
+<div class="wrap">
+<div class="stage">
+<div class="view"><div class="top"><select id="selA" aria-label="Left controller"></select></div>
+<canvas id="cvA" aria-label="Left replay"></canvas>
+<div class="read" id="readA"></div></div>
+<div class="view"><div class="top"><select id="selB" aria-label="Right controller"></select></div>
+<canvas id="cvB" aria-label="Right replay"></canvas>
+<div class="read" id="readB"></div></div>
+</div>
+<div class="ctl">
+<button id="play" aria-label="Play or pause">Pause</button>
+<span class="clock" id="clock">–</span>
+<input id="scrub" type="range" min="0" max="449" value="0" step="1" aria-label="Replay time">
+<select id="speed" aria-label="Playback speed"><option value="1">1×</option><option value="4" selected>4×</option><option value="10">10×</option></select>
+</div>
+<div class="key">
+<span><i style="background:#cfd4da"></i>moving car</span>
+<span><i style="background:#f2b8cf"></i>stopped under 20 s</span>
+<span><i style="background:#e24d8b"></i>20–60 s</span>
+<span><i style="background:#b0175a"></i>over 60 s</span>
+<span><i style="background:var(--go)"></i>green</span>
+<span><i style="background:var(--amber)"></i>yellow</span>
+<span><i style="background:var(--stop)"></i>red stop line</span>
+</div>
+<p class="small mute" id="loadnote">Loading recorded episodes…</p>
+<div class="figs">
+<div class="fig"><b class="go">−30%</b><span>average wait vs the deployed plan, Cologne, 10 seeds</span></div>
+<div class="fig"><b>0</b><span>skipped all-red clearances or cut pedestrian greens with the shield on</span></div>
+<div class="fig"><b>−12%</b><span>vs max-pressure on a 4×4 grid at peak, both under the same safety rules</span></div>
+</div>
+</div>
+</section>
+
+<style>
+.chart{position:relative}
+.chart svg{display:block;width:100%;height:300px;overflow:visible}
+.chart svg text{fill:var(--mute);font-size:13px;font-family:inherit}
+.tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px;line-height:1.4;display:none;white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin:6px 0 10px;font-size:14px}
+.legend i{display:inline-block;width:18px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.metricpick{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.metricpick button[aria-pressed=true]{border-color:var(--ink);font-weight:600}
+</style>
+<section class="band" aria-label="Whole hour">
+<div class="wrap">
+<h2 id="charttitle">Stopped vehicles across the hour</h2>
+<div class="metricpick" role="group" aria-label="Metric">
+<button id="m-queue" data-m="queue" aria-pressed="true">Stopped vehicles</button>
+<button id="m-veh" data-m="veh" aria-pressed="false">Vehicles in network</button>
+<button id="m-wait" data-m="wait" aria-pressed="false">Mean wait so far (s)</button>
+</div>
+<div class="legend" id="legend"></div>
+<div class="chart" id="chartbox"><svg id="chart" role="img" aria-label="Time series per controller"></svg><div class="tip" id="tip"></div></div>
+<p class="small mute">The lighter band is the stretch shown in the replay; the vertical line follows the replay clock.</p>
+</div>
+</section>
+
+<style>
+.outcome{background:#101215}
+.bars{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:22px 40px}
+.bars h3{font-size:16px;margin:0 0 8px;font-weight:600}
+.row{display:grid;grid-template-columns:minmax(0,9em) minmax(0,1fr) 4.5em;gap:10px;align-items:center;margin:6px 0;font-size:14px}
+.row .bar{height:14px;border-radius:0 4px 4px 0;background:var(--line)}
+.row .val{text-align:end;font-weight:600}
+</style>
+<section class="band outcome" aria-label="Outcomes">
+<div class="wrap">
+<h2>Outcome of this episode</h2>
+<div class="bars" id="bars"></div>
+<p class="small mute">One seed (1000) shown here; the headline figures are means over 10 held-out seeds with paired 95% confidence intervals, in the project README.</p>
+</div>
+</section>
+
+<style>
+.phases{display:grid;gap:4px}
+.ph{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr);gap:4px 24px;padding:14px 0;border-top:1px solid var(--line)}
+.ph b{font-weight:800}
+.ph .mute{font-size:14px}
+@media(max-width:600px){.ph{grid-template-columns:minmax(0,1fr)}}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-x:auto;font-size:14px}
+</style>
+<section class="band" aria-label="Project">
+<div class="wrap">
+<h2>What each phase established</h2>
+<div class="phases" id="phases"></div>
+<h2 style="margin-top:36px">Run it yourself</h2>
+<pre>python scripts/record_trace.py          # re-record these episodes
+python -m http.server -d dashboard 8000 # then open http://localhost:8000</pre>
+<p class="small mute">Simulation: SUMO. Real networks: RESCO benchmark (Cologne TAPASCologne, Ingolstadt InTAS). Agents, environment and safety shield written from scratch in PyTorch.</p>
+</div>
+</section>
+
+<script>
+{
+const COLORS = ['#338ced', '#e76624', '#00a888'];
+const SIG = { G: '#34d27b', y: '#ffc233', r: '#ff4a4a' };
+const WAIT = w => w <= 0 ? '#cfd4da' : w < 20 ? '#f2b8cf' : w < 60 ? '#e24d8b' : '#b0175a';
+const PHASES = [
+  ['Baselines', 'Fixed-time, Webster, actuated and max-pressure on one junction. Found that permissive left turns deadlock the box under heavy demand; fixed with protected-only turns.'],
+  ['Single-agent RL', 'DQN and PPO from scratch. Beat fixed-time and actuated, but not max-pressure on an isolated junction: it is close to optimal there.'],
+  ['Grids, shared policy', '16 signals share one network. First statistically real win: −6.3 s (−12%) vs max-pressure on a 4×4 grid at peak.'],
+  ['Coordination', 'MAPPO critic and a cooperative reward. The reward lowers average wait; the critic cuts worst-case waits and gridlock (−41% teleports at peak). No green waves: the actor never sees its neighbours.'],
+  ['Safety', 'A shield enforces all-red clearance, pedestrian greens, max-red, spillback and ambulance pre-emption: timing violations drop to 0. Safety costs 40–70% delay, mostly clearance time; under the same rules RL still wins by 12%.'],
+  ['Real networks', 'A junction-agnostic phase network runs on any junction. Cologne: −30% vs the deployed plan. Ingolstadt: ties the best adaptive controller. Dead detectors are the real threat; training with random faults recovers the lead.'],
+];
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+$('phases').innerHTML = PHASES.map(([t, d]) => `<div class="ph"><b>${esc(t)}</b><span class="mute">${esc(d)}</span></div>`).join('');
+
+const cache = {};
+let scene = null, frame = 0, playing = true, metric = 'queue', last = 0, acc = 0;
+const sel = { A: 0, B: 2 };
+
+async function load(id) {
+  if (cache[id]) return cache[id];
+  $('loadnote').textContent = 'Loading recorded episodes…';
+  const res = await fetch(`data/${id}.json`);
+  const reader = res.body.getReader();
+  const chunks = []; let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); got += value.length;
+    $('loadnote').textContent = `Loading recorded episodes… ${(got / 1048576).toFixed(1)} MB`;
+  }
+  const buf = new Uint8Array(got); let o = 0;
+  for (const c of chunks) { buf.set(c, o); o += c.length; }
+  const d = JSON.parse(new TextDecoder().decode(buf));
+  for (const c of d.controllers) {
+    const bin = atob(c.frames), n = bin.length >> 1, arr = new Int16Array(n);
+    for (let i = 0; i < n; i++) { const lo = bin.charCodeAt(2 * i), hi = bin.charCodeAt(2 * i + 1); arr[i] = (hi << 8 | lo) << 16 >> 16; }
+    const offs = []; let p = 0;
+    while (p < arr.length) { offs.push(p); p += 1 + 4 * arr[p]; }
+    c.arr = arr; c.offs = offs;
+  }
+  $('loadnote').textContent = `${d.controllers.length} controllers, same traffic (seed 1000). Replay window: minutes ${d.window[0] / 60}–${d.window[1] / 60} of the hour.`;
+  return (cache[id] = d);
+}
+
+// ---------- replay canvases
+const views = { A: { cv: $('cvA'), bg: null }, B: { cv: $('cvB'), bg: null } };
+function fit(v) {
+  const cv = v.cv, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  const [x0, y0, x1, y1] = scene.bounds, pad = 14;
+  const s = Math.min((w - 2 * pad) / (x1 - x0), (h - 2 * pad) / (y1 - y0));
+  v.tx = x => (pad + (w - 2 * pad - s * (x1 - x0)) / 2 + (x - x0) * s) * dpr;
+  v.ty = y => (h - pad - (h - 2 * pad - s * (y1 - y0)) / 2 - (y - y0) * s) * dpr;
+  v.s = s * dpr;
+  const bg = document.createElement('canvas'); bg.width = cv.width; bg.height = cv.height;
+  const g = bg.getContext('2d');
+  g.fillStyle = '#15171a'; g.fillRect(0, 0, bg.width, bg.height);
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  for (const pass of [0, 1]) for (const e of scene.edges) {
+    g.beginPath();
+    for (let i = 0; i < e.p.length; i += 2) { const X = v.tx(e.p[i]), Y = v.ty(e.p[i + 1]); i ? g.lineTo(X, Y) : g.moveTo(X, Y); }
+    g.strokeStyle = pass ? '#2b2f36' : '#3a3f47';
+    g.lineWidth = Math.max(e.w * v.s + (pass ? 0 : 2 * dpr), pass ? 3 * dpr : 4.5 * dpr);
+    g.stroke();
+  }
+  v.bg = bg;
+}
+function drawView(key) {
+  const v = views[key], c = scene.controllers[sel[key]];
+  if (!v.bg) fit(v);
+  const g = v.cv.getContext('2d');
+  g.drawImage(v.bg, 0, 0);
+  const [x0, y0] = scene.bounds, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const st = c.signals[frame] || '';
+  g.lineCap = 'butt';
+  scene.stops.forEach((s, i) => {
+    const L = Math.hypot(s.dx, s.dy) || 1, nx = -s.dy / L, ny = s.dx / L;
+    const half = Math.max(1.6, 3.5 * dpr / v.s);           // at least ~7 px long, whatever the zoom
+    g.strokeStyle = SIG[st[i]] || SIG.r; g.lineWidth = Math.max(1.2 * v.s, 3 * dpr);
+    g.beginPath(); g.moveTo(v.tx(s.x + nx * half), v.ty(s.y + ny * half)); g.lineTo(v.tx(s.x - nx * half), v.ty(s.y - ny * half)); g.stroke();
+  });
+  const a = c.arr, p = c.offs[frame];
+  let stopped = 0, waitSum = 0;
+  if (p !== undefined) {
+    const n = a[p], len = Math.max(4.5 * v.s, 4.5 * dpr), wid = Math.max(1.9 * v.s, 2.5 * dpr);
+    for (let k = 0; k < n; k++) {
+      const q = p + 1 + 4 * k, X = v.tx(a[q] / 2 + x0), Y = v.ty(a[q + 1] / 2 + y0), ang = a[q + 2] * Math.PI / 180, w = a[q + 3];
+      if (w > 0) { stopped++; waitSum += w; }
+      g.save(); g.translate(X, Y); g.rotate(ang); g.fillStyle = WAIT(w); g.fillRect(-wid / 2, -len / 2, wid, len); g.restore();
+    }
+    const readouts = [[n, 'vehicles now'], [stopped, 'stopped now'], [Math.round(c.metrics.avg_wait) + ' s', 'avg wait, whole hour']];
+    $('read' + key).innerHTML = readouts.map(([b, t]) => `<div><b>${esc(b)}</b>${esc(t)}</div>`).join('');
+  }
+}
+function fmtClock(sec) { const m = Math.floor(sec / 60), s = sec % 60; return `${m}:${String(s).padStart(2, '0')}`; }
+function render() {
+  if (!scene) return;
+  drawView('A'); drawView('B');
+  const t = scene.window[0] + frame;
+  $('clock').textContent = fmtClock(t);
+  $('scrub').value = frame;
+  moveCursor();
+}
+function loop(ts) {
+  if (scene && playing) {
+    acc += Math.min(ts - (last || ts), 250) * Number($('speed').value) / 1000;
+    while (acc >= 1) { acc -= 1; frame = (frame + 1) % (scene.window[1] - scene.window[0]); }
+    render();
+  }
+  last = ts;
+  requestAnimationFrame(loop);
+}
+
+// ---------- whole-hour chart
+const svg = $('chart'), tip = $('tip');
+let X = null, Y = null;
+function drawChart() {
+  if (!scene) return;
+  const W = svg.clientWidth, H = 300, L = 48, R = 16, T = 12, B = 34;
+  const cs = scene.controllers, t = cs[0].series.t, tmax = t[t.length - 1];
+  const ymax = Math.max(1, ...cs.flatMap(c => c.series[metric])) * 1.08;
+  X = x => L + (W - L - R) * x / tmax; Y = y => T + (H - T - B) * (1 - y / ymax);
+  const step = ymax > 400 ? 100 : ymax > 150 ? 50 : ymax > 60 ? 20 : 10;
+  let h = '';
+  h += `<rect x="${X(scene.window[0])}" y="${T}" width="${X(scene.window[1]) - X(scene.window[0])}" height="${H - T - B}" fill="#ffffff" fill-opacity="0.05"/>`;
+  for (let y = 0; y <= ymax; y += step) h += `<line x1="${L}" x2="${W - R}" y1="${Y(y)}" y2="${Y(y)}" stroke="#33383f" stroke-width="1"/><text x="${L - 8}" y="${Y(y) + 4}" text-anchor="end">${y}</text>`;
+  for (let m = 0; m <= tmax / 60; m += 10) h += `<text x="${X(m * 60)}" y="${H - 10}" text-anchor="middle">${m} min</text>`;
+  cs.forEach((c, i) => {
+    const d = c.series.t.map((tt, k) => `${k ? 'L' : 'M'}${X(tt).toFixed(1)},${Y(c.series[metric][k]).toFixed(1)}`).join('');
+    h += `<path d="${d}" fill="none" stroke="${COLORS[i]}" stroke-width="2" stroke-linejoin="round"/>`;
+  });
+  h += `<line id="cursor" y1="${T}" y2="${H - B}" stroke="#eef0f2" stroke-width="1"/><g id="dots"></g>`;
+  h += `<rect id="hit" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>`;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.innerHTML = h;
+  $('legend').innerHTML = cs.map((c, i) => `<span><i style="background:${COLORS[i]}"></i>${esc(c.label)}</span>`).join('');
+  moveCursor();
+}
+function moveCursor() {
+  const cur = svg.querySelector('#cursor');
+  if (!cur || !X) return;
+  const x = X(scene.window[0] + frame);
+  cur.setAttribute('x1', x); cur.setAttribute('x2', x);
+}
+const ro = new ResizeObserver(() => { if (scene) { views.A.bg = views.B.bg = null; drawChart(); render(); } });
+ro.observe(svg); ro.observe($('cvA'));
+svg.addEventListener('pointermove', e => {
+  if (!scene || !X) return;
+  const r = svg.getBoundingClientRect(), cs = scene.controllers, t = cs[0].series.t;
+  const tx = (e.clientX - r.left - 48) / (r.width - 64) * t[t.length - 1];
+  const k = Math.max(0, Math.min(t.length - 1, Math.round(tx / scene.series_every)));
+  const unit = metric === 'wait' ? ' s' : '';
+  tip.innerHTML = `<b>${fmtClock(t[k])}</b><br>` + cs.map((c, i) => `<span style="color:${COLORS[i]}">■</span> ${esc(c.label)}: ${esc(c.series[metric][k])}${unit}`).join('<br>');
+  tip.style.display = 'block';
+  const left = Math.min(e.clientX - r.left + 12, r.width - tip.offsetWidth - 4);
+  tip.style.left = Math.max(0, left) + 'px'; tip.style.top = '8px';
+  svg.querySelector('#dots').innerHTML = cs.map((c, i) => `<circle cx="${X(t[k])}" cy="${Y(c.series[metric][k])}" r="4.5" fill="${COLORS[i]}" stroke="#15171a" stroke-width="2"/>`).join('');
+});
+svg.addEventListener('pointerleave', () => { tip.style.display = 'none'; const d = svg.querySelector('#dots'); if (d) d.innerHTML = ''; });
+
+// ---------- outcome bars
+function drawBars() {
+  const cs = scene.controllers;
+  const groups = [
+    ['avg_wait', 'Average wait per vehicle (s)', true], ['p95_wait', '95th-percentile wait (s)', true],
+    ['throughput', 'Vehicles through in the hour', false], ['v_all_red', 'Switches without all-red clearance', true],
+  ];
+  $('bars').innerHTML = groups.map(([k, title]) => {
+    const max = Math.max(1, ...cs.map(c => c.metrics[k] || 0));
+    return `<div><h3>${esc(title)}</h3>` + cs.map((c, i) => {
+      const v = c.metrics[k] || 0;
+      return `<div class="row"><span>${esc(c.label)}</span><div class="bar" style="width:${Math.max(v / max * 100, 0.8)}%;background:${COLORS[i]}"></div><span class="val">${esc(k === 'throughput' || k === 'v_all_red' ? Math.round(v) : v.toFixed(1))}</span></div>`;
+    }).join('') + '</div>';
+  }).join('');
+}
+
+// ---------- wiring
+function fillSelects() {
+  for (const key of ['A', 'B']) {
+    $('sel' + key).innerHTML = scene.controllers.map((c, i) => `<option value="${i}">${esc(c.label)}</option>`).join('');
+    $('sel' + key).value = sel[key];
+  }
+}
+async function show(id) {
+  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.scene === id)));
+  scene = await load(id);
+  sel.A = 0; sel.B = scene.controllers.length - 1; frame = 0;
+  $('scrub').max = scene.window[1] - scene.window[0] - 1;
+  views.A.bg = views.B.bg = null;
+  fillSelects(); drawChart(); drawBars(); render();
+}
+document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => show(b.dataset.scene)));
+document.querySelectorAll('.metricpick button').forEach(b => b.addEventListener('click', () => {
+  metric = b.dataset.m;
+  document.querySelectorAll('.metricpick button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+  $('charttitle').textContent = b.textContent + (metric === 'wait' ? '' : ' across the hour');
+  drawChart();
+}));
+$('selA').addEventListener('change', e => { sel.A = Number(e.target.value); render(); });
+$('selB').addEventListener('change', e => { sel.B = Number(e.target.value); render(); });
+$('play').addEventListener('click', () => { playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; });
+$('scrub').addEventListener('input', e => { frame = Number(e.target.value); render(); });
+if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { playing = false; $('play').textContent = 'Play'; }
+show('cologne8_real').catch(err => { $('loadnote').textContent = 'Could not load the recorded episodes (' + err.message + '). Serve the folder: python -m http.server -d dashboard'; });
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>

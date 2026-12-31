@@ -1,7 +1,25 @@
 # Adaptive Traffic Signal Control with Multi-Agent RL and Safety Constraints
 
-Built from scratch: our own SUMO/TraCI environment (no sumo-rl) and, from Phase 2, our own
-PyTorch implementations of DQN, PPO, MAPPO and Lagrangian PPO (no Stable-Baselines3).
+A learned, safety-shielded signal controller that cuts average waiting time by **30%** against the plan deployed on
+a real Cologne corridor (117.3 s → 81.9 s, 95% CI −38.7 to −32.1 s, 10 held-out seeds), while meeting a safety spec
+(all-red clearance, pedestrian greens, max-red, spillback, ambulance pre-emption) that the deployed plan doesn't.
+
+Built from scratch: our own SUMO/TraCI environment (no sumo-rl) and our own PyTorch implementations of DQN, PPO,
+MAPPO and Lagrangian PPO (no Stable-Baselines3).
+
+![Actuated vs RL on the 4x4 grid, same traffic](docs/replay_grid4x4.gif)
+
+| Result | Number |
+|---|---|
+| Cologne, recorded demand, vs the deployed plan | **−30%** average wait, P95 554 → 362 s |
+| 4×4 grid at peak, vs max-pressure, both under the same safety rules | **−12%** (−9.3 s [−10.4, −8.2]) |
+| Safety violations with the shield (all-red, pedestrian green) | **0** for every controller |
+| Ambulance wait with pre-emption | 3–4× lower, for 0.2 s of everyone else's wait |
+| 20% dead detectors, robust-trained agent vs the standard one | −12.8 s [−17.4, −8.2] |
+
+**See it:** `dashboard/index.html` replays two controllers side by side on the same traffic
+(`python scripts/record_trace.py`, then `python -m http.server -d dashboard 8000`).
+**Read it:** the technical report covers setup, methods, safety, results and limitations.
 
 | Phase | What | Status |
 |---|---|---|
@@ -12,7 +30,7 @@ PyTorch implementations of DQN, PPO, MAPPO and Lagrangian PPO (no Stable-Baselin
 | 4 | MAPPO (neighbour critic) + cooperative reward, factorial study, green-wave analysis | ✅ |
 | 5 | Safety spec, shield (action masking), Lagrangian PPO, ambulance pre-emption | ✅ |
 | 6 | Junction-agnostic agent, real networks (Cologne, Ingolstadt, OSM import), stress tests, robust training | ✅ |
-| 7 | Dashboard, report | ⏳ |
+| 7 | Replay dashboard, SUMO-GUI GIFs, technical report, resume bullets | ✅ |
 
 ## Setup (Windows, PowerShell)
 
@@ -127,7 +145,8 @@ atsc/
   utils/sumo_utils.py    finds SUMO binaries on Windows/Linux
 configs/single_intersection.yaml
 scripts/build_network.py, run_controller.py, evaluate.py, train.py, reward_ablation.py, plot_training.py,
-        analyze_coordination.py, fetch_resco.py, fetch_osm.py
+        analyze_coordination.py, fetch_resco.py, fetch_osm.py, record_trace.py, record_gui_gif.py
+dashboard/  index.html + data/*.json (replay viewer)
 tests/test_env.py, test_baselines.py, test_agents.py, test_grid.py, test_mappo.py, test_safety.py, test_phase6.py
 docs/  learning curves and the Phase 2 results table
 ```
@@ -539,3 +558,31 @@ and the metrics see ground truth). Full tables: `docs/phase6_robustness.md`.
   episode gives the best controller under failure (**−12.8 s** [−17.4, −8.2] vs the standard agent, P95 −40 s),
   but costs 7 s in clean conditions. Which agent to deploy depends on how reliable the detectors are.
 - **Surges:** RL stays best (actuated degrades badly and unpredictably: ±33 s across seeds).
+
+## Phase 7: dashboard, GIFs, report
+
+- **Replay dashboard** (`dashboard/index.html`). Two synchronised top-down replays of the same traffic under any two
+  controllers: cars coloured by how long they've been stopped, stop lines in their live signal colour, play / scrub /
+  speed. Below: the whole hour as a time series (stopped vehicles, vehicles in network, mean wait) with the replay
+  window and clock marked, then outcome bars (average and P95 wait, throughput, skipped all-red clearances) and the
+  phase-by-phase summary. Scenes: Cologne (deployed plan, actuated, RL) and the 4×4 grid at peak (actuated,
+  max-pressure, RL). `scripts/record_trace.py` records them: 7.5 minutes of positions, headings, stop times and
+  signal states per second, plus whole-hour series. Serve the folder (`python -m http.server -d dashboard 8000`),
+  since the page fetches its data.
+- **GIFs from the real SUMO GUI** (`docs/replay_grid4x4.gif`, `docs/replay_cologne8.gif`): two controllers, same seed,
+  side by side, 150 s each. `scripts/record_gui_gif.py` runs `sumo-gui`, screenshots every simulated second and joins
+  the two with ffmpeg. Headless Linux: `xvfb-run -s "-screen 0 1600x1000x24" python scripts/record_gui_gif.py`.
+  `--box` picks the area and `--exaggerate` enlarges the cars.
+
+![Cologne: deployed plan vs RL](docs/replay_cologne8.gif)
+
+## Resume bullets
+
+- Built a multi-agent reinforcement learning traffic-signal controller from scratch (PyTorch, SUMO): DQN, PPO, MAPPO
+  and Lagrangian PPO, with a safety shield enforcing all-red clearance, pedestrian timing, max-red, spillback and
+  ambulance priority.
+- Cut average vehicle waiting time by 30% vs the deployed signal plan on a real Cologne corridor (10 seeds, 95% CI),
+  and by 12% vs max-pressure on a 16-signal grid under identical safety rules.
+- Designed a 4.9k-parameter junction-agnostic policy that runs unchanged on any intersection; made it robust to
+  failed detectors with randomised training (−12.8 s wait with 20% sensors down).
+- Wrote the evaluation harness (paired seeds, confidence intervals, 50 tests) and an interactive replay dashboard.

@@ -50,6 +50,7 @@ class SumoEnv:
         self.shield_on = bool((sig_cfg.get("shield", {}) or {}).get("enabled", False))
         self.costs_on = bool(e.get("costs", False))
         self.masks: dict = {}
+        self.on_tick = None
         self.label = f"sim{next(_label_counter)}"
         self.conn = None
         self.signals: dict[str, TrafficSignal] = {}
@@ -85,6 +86,8 @@ class SumoEnv:
         if self.gui:
             cmd += ["--start", "true", "--quit-on-end", "true",
                     "--delay", str(e.get("gui_delay_ms", 50))]
+            if e.get("gui_settings"):
+                cmd += ["--gui-settings-file", str(e["gui_settings"])]
         return cmd
 
     def _start(self, seed: int) -> None:
@@ -264,6 +267,8 @@ class SumoEnv:
             self._update_metrics()
             if preempt:
                 self._update_preemption(t)
+            if self.on_tick is not None:      # recorder / dashboard hook, once per simulated second
+                self.on_tick(self, t)
             if t >= self.begin + self.episode_seconds or any(s.time_to_act(t) for s in self.signals.values()):
                 break
 
